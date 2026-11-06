@@ -19,7 +19,7 @@ function Test-SetupReviewCurrent {
  try{$age=([datetimeoffset]::Now-[datetimeoffset]$script:SetupCandidate.Time).TotalSeconds;return ($age -ge -10 -and $age -le 300)}catch{return $false}
 }
 function Get-SetupSelection {
- return @{ClientIds=@($script:SetupChecks|Where-Object IsChecked|ForEach-Object {$_.Tag.Id});Proxy=$ui.SetupProxy.Text.Trim();FlClashDirectory=$ui.FlClashFolder.Text.Trim();AllowRuntimeDownload=($ui.PrepareRuntime.IsChecked -eq $true);RequireBrowserUDP=($ui.SetupUDP.IsChecked -eq $true)}
+ return @{ClientIds=@($script:SetupChecks|Where-Object IsChecked|ForEach-Object {$_.Tag.Id});Proxy=$ui.SetupProxy.Text.Trim();FlClashDirectory=$ui.FlClashFolder.Text.Trim();RoutingProvider=$(if($script:SetupV2ray -and $script:SetupV2ray.Proxy -eq $ui.SetupProxy.Text.Trim()){"v2rayN"}else{"FlClash"});AllowRuntimeDownload=($ui.PrepareRuntime.IsChecked -eq $true);RequireBrowserUDP=($ui.SetupUDP.IsChecked -eq $true)}
 }
 function Restore-SetupSelection($selection){
  foreach($box in $script:SetupChecks){$box.IsChecked=($box.Tag.Id -in @($selection.ClientIds))}
@@ -28,6 +28,7 @@ function Restore-SetupSelection($selection){
  Update-SetupActions
 }
 function Show-SetupFailure([string]$message){
+ if($message -match 'Cannot confirm one route for ([^;]+);'){$message=($labels.v2rayRouteUnverified -f $matches[1])}
  $ui.SetupHint.Text=if($script:SetupStep -eq 1){$labels.discoverHint}else{$labels.reviewHint}
  $ui.SetupError.Text=$labels.failure+$(switch -Exact ($message){
   'The exit check expired. Test and confirm again.'{$labels.expiredHint}
@@ -41,12 +42,11 @@ $script:SetupStep=1; $script:SetupBusy=$false; $script:SetupWorker=$null; $scrip
 function Update-SetupActions {
  $selected=@($script:SetupChecks|Where-Object IsChecked).Count -gt 0
  $review=($script:SetupStep -eq 2);$current=Test-SetupReviewCurrent
- if($review -and !$current){$ui.ConfirmExit.IsChecked=$false}
- $ui.SetupNext.IsEnabled=(!$script:SetupBusy -and $(if($review){$script:SetupCandidate -and (!$current -or $ui.ConfirmExit.IsChecked -eq $true)}else{$selected}))
+ $ui.SetupNext.IsEnabled=(!$script:SetupBusy -and $(if($review){$script:SetupCandidate -and $ui.ConfirmExit.IsChecked -eq $true}else{$selected}))
  $ui.SetupBack.IsEnabled=!$script:SetupBusy; $ui.CloseSetup.IsEnabled=!$script:SetupBusy
  $ui.DiscoverySection.IsEnabled=!$script:SetupBusy; $ui.ReviewSection.IsEnabled=!$script:SetupBusy
- $ui.ConfirmExit.IsEnabled=(!$script:SetupBusy -and $current)
- $action=if(!$review){'probe'}elseif(!$current){'retest'}else{'enable'}
+ $ui.ConfirmExit.IsEnabled=(!$script:SetupBusy -and $review -and [bool]$script:SetupCandidate)
+ $action=if(!$review){'probe'}else{'enable'}
  if($script:SetupAction -ne $action){
   $caption=switch($action){'probe'{$labels.probeButton};'retest'{$labels.retestButton};'enable'{$labels.enableButton}}
   Set-GuardActionContent $ui.SetupNext $(if($action -eq 'enable'){'shield-check'}else{'refresh-cw'}) $caption
@@ -65,27 +65,34 @@ function Set-SetupScreen([int]$step){
  Update-SetupActions
 }
 function Set-SetupDiscovery($data){
+ $script:SetupV2ray=$data.V2rayN
  $script:SetupChecks=@(); $ui.SetupClientList.Children.Clear()
  foreach($client in @($data.Clients|Where-Object Supported)){
-  $box=[Windows.Controls.CheckBox]::new();$box.SetResourceReference([Windows.Controls.Control]::ForegroundProperty,'Ink_E7E9EA');$box.Content=$client.Name;$box.Tag=$client;$box.IsChecked=$true;$box.Margin='0,0,0,10'
+  $box=[Windows.Controls.CheckBox]::new();$box.SetResourceReference([Windows.Controls.Control]::ForegroundProperty,'Ink_E7E9EA');$box.Content=$client.Name;$box.Tag=$client;$box.IsChecked=(!$script:SetupV2ray -or $client.Kind -in @("Code","Desktop"));$box.Margin='0,0,0,10'
   $box.Add_Checked({Update-SetupActions});$box.Add_Unchecked({Update-SetupActions});$ui.SetupClientList.Children.Add($box)|Out-Null;$script:SetupChecks+=$box
  }
  foreach($shim in @($data.UnsupportedShims)){$text=[Windows.Controls.TextBlock]::new();$text.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty,'Ink_A2A9AF');$text.Text=$shim.UnsupportedReason;$text.FontSize=11;$text.TextWrapping='Wrap';$text.Margin='0,0,0,8';$ui.SetupClientList.Children.Add($text)|Out-Null}
  $ui.ProxyCandidates.Items.Clear(); foreach($proxy in @($data.ProxyCandidates)){$ui.ProxyCandidates.Items.Add([string]$proxy.Proxy)|Out-Null}
  $ui.ProxyCandidates.Visibility=if($ui.ProxyCandidates.Items.Count -gt 1){'Visible'}else{'Collapsed'};if($ui.ProxyCandidates.Items.Count){$ui.ProxyCandidates.SelectedIndex=0}else{$ui.SetupProxy.Text='http://127.0.0.1:7890'}
- $ui.FlClashFolder.Text=[string]$data.FlClashDirectory
+ $ui.FlClashFolder.Text=if($script:SetupV2ray){''}else{[string]$data.FlClashDirectory};$ui.FlClashFolder.IsEnabled=(!$script:SetupV2ray)
  $ui.ProxyAppsText.Text=if(@($data.ProxyApps).Count){$labels.proxyApps+(@($data.ProxyApps|ForEach-Object{if($_ -is [string]){$_}else{$_.Name}})-join ', ')}else{$labels.unknownProxy}
+ if($script:SetupV2ray){$ui.ProxyAppsText.Text=$labels.v2rayDetected}
  Set-SetupScreen 1
  $selectionPath=Join-Path $root '.state\setup-selection.json'
  if(!$UiSmokeTest -and (Test-Path -LiteralPath $selectionPath)){
   try{Restore-SetupSelection (Get-Content -LiteralPath $selectionPath -Raw -Encoding UTF8|ConvertFrom-Json)}catch{Show-SetupFailure $_.Exception.Message}
  }
  if(!$script:SetupChecks.Count){$ui.SetupHint.Text=$labels.noClient}
+ if(!$UiSmokeTest -and !$script:SetupReviewRestored){
+  $reviewPath=Join-Path $root '.state\setup-review.json'
+  if(Test-Path -LiteralPath $reviewPath){try{$resume=Get-Content -LiteralPath $reviewPath -Raw -Encoding UTF8|ConvertFrom-Json;if($resume.Config -and $resume.ReviewHash -and $resume.Time){$script:SetupReviewRestored=$true;Set-SetupReview $resume}}catch{Show-SetupFailure $_.Exception.Message}}
+ }
 }
 function Set-SetupReview($candidate){
  $script:SetupCandidate=$candidate;$ui.ReviewIP.Text=$candidate.Config.ExpectedIPv4;$ui.ReviewCountry.Text=$labels.country+$candidate.Config.ExpectedCountry
  $ui.ReviewNode.Text=$labels.node+$candidate.NodeName;$ui.ReviewProxy.Text=$candidate.Config.Proxy
  $ui.ReviewPrograms.Text=$labels.programs+(@($candidate.Config.Clients.Name)-join ', ');$ui.ConfirmExit.IsChecked=$false;Set-SetupScreen 2
+ if(!$UiSmokeTest){[IO.File]::WriteAllText((Join-Path $root '.state\setup-review.json'),($candidate|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))}
 }
 function Show-SetupProgress($progress,[int]$elapsed){
  $caption=switch($progress.Phase){
@@ -103,10 +110,15 @@ function Show-SetupProgress($progress,[int]$elapsed){
  $ui.SetupHint.Text=$caption+' '+($labels.elapsed -f $elapsed)
 }
 function Poll-SetupProgress {
- if(!$script:SetupWorker -or $script:SetupWorker.Mode -ne 'Enable'){return}
+ if(!$script:SetupWorker){return}
+ $elapsed=[int]([datetimeoffset]::Now-$script:SetupWorker.StartedAt).TotalSeconds
+ if($script:SetupWorker.Mode -ne 'Enable'){
+  $caption=if($script:SetupWorker.Mode -eq 'Discover'){$labels.scanBusy}else{$labels.probeBusy}
+  $ui.SetupHint.Text=$caption+' '+($labels.elapsed -f $elapsed);return
+ }
  $progress=$null;$path=$script:SetupWorker.Result+'.progress.json'
  if(Test-Path -LiteralPath $path){try{$progress=Get-Content -LiteralPath $path -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
- Show-SetupProgress $progress ([int]([datetimeoffset]::Now-$script:SetupWorker.StartedAt).TotalSeconds)
+ Show-SetupProgress $progress $elapsed
 }
 function Begin-SetupWorker([string]$mode,$data){
  if($script:SetupBusy){return}
@@ -118,7 +130,9 @@ function Begin-SetupWorker([string]$mode,$data){
   if($data){$inputPath=Join-Path $root ('.state\setup-input-'+$id+'.json');[IO.File]::WriteAllText($inputPath,($data|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false));$arguments+=' -InputFile "'+$inputPath+'"'}
   if($mode -eq 'Enable'){$arguments+=' -Confirmed -ReviewHash '+$script:SetupCandidate.ReviewHash}
   $process=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput ($result+'.log') -RedirectStandardError ($result+'.err') -PassThru
+  $null=$process.Handle
   $script:SetupWorker=@{Process=$process;Result=$result;Mode=$mode;StartedAt=[datetimeoffset]::Now}
+  Write-SetupUIState $mode
  }catch{$script:SetupBusy=$false;Show-SetupFailure $_.Exception.Message;Update-SetupActions}
 }
 $ui.ProxyCandidates.Add_SelectionChanged({if($ui.ProxyCandidates.SelectedItem){$ui.SetupProxy.Text=[string]$ui.ProxyCandidates.SelectedItem}})
@@ -131,23 +145,37 @@ function Invoke-SetupNext {
   $selection=Get-SetupSelection
   if(!$UiSmokeTest){[IO.File]::WriteAllText((Join-Path $root '.state\setup-selection.json'),($selection|ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))}
   Begin-SetupWorker 'Probe' $selection
- }elseif(!(Test-SetupReviewCurrent)){
-  $ui.ConfirmExit.IsChecked=$false;Begin-SetupWorker 'Probe' (Get-SetupSelection)
  }elseif($ui.ConfirmExit.IsChecked){Begin-SetupWorker 'Enable' $script:SetupCandidate}
 }
 $ui.SetupNext.Add_Click({Invoke-SetupNext})
 $timer=[Windows.Threading.DispatcherTimer]::new();$timer.Interval=[TimeSpan]::FromMilliseconds(300)
-$timer.Add_Tick({
- if(!$script:SetupWorker -or !$script:SetupWorker.Process.HasExited){Poll-SetupProgress;if(!$script:SetupBusy -and $script:SetupStep -eq 2){Update-SetupActions};return}
- $worker=$script:SetupWorker;$script:SetupWorker=$null;$script:SetupBusy=$false
+function Write-SetupUIState([string]$mode) {
+ if($UiSmokeTest){return}
+ $state=[ordered]@{Time=[datetimeoffset]::Now.ToString('o');UIProcessId=$PID;Mode=$mode;Busy=[bool]$script:SetupBusy;Step=$script:SetupStep;Ready=[bool]$script:SetupReady;ErrorVisible=($ui.SetupError.Visibility -eq 'Visible');CanConfirm=$ui.ConfirmExit.IsEnabled;CanContinue=$ui.SetupNext.IsEnabled}
+ try{[IO.File]::WriteAllText((Join-Path $root '.state\setup-ui-state.json'),($state|ConvertTo-Json),[Text.UTF8Encoding]::new($false))}catch{}
+}
+function Poll-SetupWorker {
+ if(!$script:SetupWorker){if(!$script:SetupBusy -and $script:SetupStep -eq 2){Update-SetupActions};return}
+ $worker=$script:SetupWorker;$result=$null;$readError=$null
+ if(Test-Path -LiteralPath $worker.Result){
+  try{
+   $parsed=Get-Content -LiteralPath $worker.Result -Raw -Encoding UTF8|ConvertFrom-Json
+   if($parsed.Mode -ne $worker.Mode -or $parsed.Ok -isnot [bool]){throw 'Setup completion does not match the pending operation.'}
+   $result=$parsed
+  }catch{$readError=$_.Exception.Message}
+ }
+ # A valid terminal result is authoritative even if Process.HasExited is stale.
+ if(!$result -and !$worker.Process.HasExited){Poll-SetupProgress;return}
+ $script:SetupWorker=$null;$script:SetupBusy=$false
  try{
-  if(!(Test-Path -LiteralPath $worker.Result)){throw ('Setup worker exited '+$worker.Process.ExitCode+'. See '+$worker.Result+'.err')}
-  $result=Get-Content -LiteralPath $worker.Result -Raw -Encoding UTF8|ConvertFrom-Json
-  if(!$result.Ok){throw [string]$result.Error}
+  if(!$result){if($readError){throw $readError};throw ('Setup worker exited '+$worker.Process.ExitCode+' without a completion result.')}
+  if(!$result.Ok){if($result.ReviewCandidate){Set-SetupReview $result.ReviewCandidate};throw [string]$result.Error}
   switch($worker.Mode){'Discover'{Set-SetupDiscovery $result.Data};'Probe'{Set-SetupReview $result.Data};'Enable'{$script:SetupReady=$true;$window.Close()}}
  }catch{Show-SetupFailure $_.Exception.Message}
- Update-SetupActions
-})
+ finally{try{$worker.Process.Dispose()}catch{}}
+ Update-SetupActions;Write-SetupUIState $worker.Mode
+}
+$timer.Add_Tick({Poll-SetupWorker})
 $window.Add_Closing({param($sender,$e) if($script:SetupBusy){$e.Cancel=$true}else{$timer.Stop()}})
 Set-SetupScreen 1
 if($UiSmokeTest){
@@ -157,6 +185,13 @@ if($UiSmokeTest){
  $fixture=[pscustomobject]@{Clients=@([pscustomobject]@{Id='claude-code';Name='Claude Code';Kind='Code';Path='C:\fixture\claude.exe';Supported=$true});UnsupportedShims=@();ProxyCandidates=@(@{Proxy='http://127.0.0.1:17890'});FlClashDirectory='C:\fixture\FlClash';ProxyApps=@(@{Name='FlClash'})}
  Set-SetupDiscovery $fixture
  Assert-SetupUI ($ui.SetupNext.IsEnabled -and $ui.SetupProxy.Text -eq 'http://127.0.0.1:17890') 'Installed-only selection and variable HTTP port'
+ $v2rayFixture=[pscustomobject]@{Clients=@($fixture.Clients)+@([pscustomobject]@{Id='codex-code';Name='Codex CLI';Kind='CodexCode';Path='C:\fixture\codex.exe';Supported=$true});UnsupportedShims=@();ProxyCandidates=@(@{Proxy='http://127.0.0.1:10808'});FlClashDirectory='';ProxyApps=@('v2rayN');V2rayN=[pscustomobject]@{Proxy='http://127.0.0.1:10808';ConfigPath='C:\fixture\v2rayN\binConfigs\config.json'}}
+ Set-SetupDiscovery $v2rayFixture
+ $picked=Get-SetupSelection
+ Assert-SetupUI ($picked.RoutingProvider -eq 'v2rayN' -and $picked.Proxy -eq 'http://127.0.0.1:10808') 'v2rayN port selects its own routing provider'
+ Assert-SetupUI ($picked.ClientIds.Count -eq 1 -and $picked.ClientIds[0] -eq 'claude-code') 'v2rayN defaults to Claude while preserving unselected Codex routing'
+ Assert-SetupUI (!$ui.FlClashFolder.IsEnabled -and !$ui.FlClashFolder.Text) 'v2rayN setup does not require an unrelated FlClash folder'
+ Set-SetupDiscovery $fixture
  $selection=@{ClientIds=@('claude-code');Proxy='http://127.0.0.1:17890';FlClashDirectory='C:\fixture\FlClash';RequireBrowserUDP=$true;AllowRuntimeDownload=$true}
  Restore-SetupSelection $selection
  Assert-SetupUI ($ui.SetupNext.IsEnabled -and $ui.SetupUDP.IsChecked -and $ui.SetupProxy.Text -eq $selection.Proxy) 'Setup selections can be restored without approving an exit'
@@ -171,31 +206,40 @@ if($UiSmokeTest){
  $ui.ConfirmExit.IsChecked=$false
  Assert-SetupUI (!$ui.SetupNext.IsEnabled) 'Revoked confirmation disables protection'
  $review.Time=[datetimeoffset]::Now.AddMinutes(-6).ToString('o');$ui.ConfirmExit.IsChecked=$true;Update-SetupActions
- Assert-SetupUI (!$ui.ConfirmExit.IsChecked -and !$ui.ConfirmExit.IsEnabled -and $ui.SetupNext.IsEnabled -and $script:SetupAction -eq 'retest') 'Expired confirmation is revoked and the main action becomes retest'
- function Show-SetupProgress($progress,[int]$elapsed){
- $caption=switch($progress.Phase){
-  'setup-awaiting-admin'{$labels.awaitAdmin}
-  'setup-installing'{($labels.installRules -f $progress.Detail)}
-  'setup-udp'{$labels.installUDP}
-  'checking-components'{$labels.verifyComponents}
-  'checking-firewall'{$labels.verifyFirewall}
-  'checking-routing'{$labels.verifyRouting}
-  'checking-egress'{$labels.verifyEgress}
-  'ready'{$labels.saving}
-  'setup-saving'{$labels.saving}
-  default{$labels.enableBusy}
- }
- $ui.SetupHint.Text=$caption+' '+($labels.elapsed -f $elapsed)
-}
-function Poll-SetupProgress {
- if(!$script:SetupWorker -or $script:SetupWorker.Mode -ne 'Enable'){return}
- $progress=$null;$path=$script:SetupWorker.Result+'.progress.json'
- if(Test-Path -LiteralPath $path){try{$progress=Get-Content -LiteralPath $path -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
- Show-SetupProgress $progress ([int]([datetimeoffset]::Now-$script:SetupWorker.StartedAt).TotalSeconds)
-}
+ Assert-SetupUI ($ui.ConfirmExit.IsChecked -and $ui.ConfirmExit.IsEnabled -and $ui.SetupNext.IsEnabled -and $script:SetupAction -eq 'enable') 'An older result remains confirmable and uses fresh validation when enabling'
+ # Exercise the real UI polling function, not a test copy of its implementation.
+ $completionPath=Join-Path $root ('.state\setup-completion-'+[guid]::NewGuid().ToString('N')+'.json')
+ $pending=[pscustomobject]@{HasExited=$false;ExitCode=0}
+ $pending|Add-Member ScriptMethod WaitForExit {};$pending|Add-Member ScriptMethod Dispose {}
+ $review.Time=[datetimeoffset]::Now.ToString('o')
+ try{
+  Set-SetupScreen 1;$script:SetupBusy=$true;$script:SetupCandidate=$null
+  $script:SetupWorker=@{Process=$pending;Mode='Probe';Result=$completionPath;StartedAt=[datetimeoffset]::Now.AddSeconds(-10)}
+  [IO.File]::WriteAllText($completionPath,(@{ok=$true;Mode='Probe';Data=$review}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
+  Poll-SetupWorker
+  Assert-SetupUI (!$script:SetupBusy -and $script:SetupStep -eq 2 -and $script:SetupCandidate -and !$ui.ConfirmExit.IsChecked) 'A complete probe result reaches review even when the exit flag lags'
+ }finally{$script:SetupWorker=$null;$script:SetupBusy=$false;if(Test-Path -LiteralPath $completionPath){Remove-Item -LiteralPath $completionPath}}
+ $moreCompletion=Join-Path $root ('.state\setup-completion-more-'+[guid]::NewGuid().ToString('N')+'.json')
+ try{
+  Set-SetupScreen 1;$script:SetupBusy=$true;$script:SetupWorker=@{Process=$pending;Mode='Probe';Result=$moreCompletion;StartedAt=[datetimeoffset]::Now.AddSeconds(-12)}
+  [IO.File]::WriteAllText($moreCompletion,'{"ok":',[Text.UTF8Encoding]::new($false));Poll-SetupWorker
+  Assert-SetupUI ($script:SetupBusy -and $script:SetupStep -eq 1 -and $ui.SetupHint.Text.Contains('12')) 'An incomplete live result keeps waiting and shows elapsed probe time'
+  [IO.File]::WriteAllText($moreCompletion,(@{ok=$false;Mode='Probe';Error='fixture route rejection'}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));Poll-SetupWorker
+  Assert-SetupUI (!$script:SetupBusy -and $ui.SetupError.Text.Contains('fixture route rejection') -and $ui.SetupNext.IsEnabled) 'A completed failure unlocks retry without waiting for the exit flag'
+  Set-SetupScreen 1;$script:SetupBusy=$true;$script:SetupWorker=@{Process=$pending;Mode='Discover';Result=$moreCompletion;StartedAt=[datetimeoffset]::Now}
+  [IO.File]::WriteAllText($moreCompletion,(@{ok=$true;Mode='Discover';Data=$fixture}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false));Poll-SetupWorker
+  Assert-SetupUI (!$script:SetupBusy -and $script:SetupStep -eq 1 -and $ui.SetupNext.IsEnabled) 'Completed discovery populates selectable clients without a process exit event'
+  $ended=[pscustomobject]@{HasExited=$true;ExitCode=1};$ended|Add-Member ScriptMethod Dispose {}
+  Remove-Item -LiteralPath $moreCompletion;Set-SetupScreen 1;$script:SetupBusy=$true;$script:SetupWorker=@{Process=$ended;Mode='Probe';Result=$moreCompletion;StartedAt=[datetimeoffset]::Now}
+  Poll-SetupWorker
+  Assert-SetupUI (!$script:SetupBusy -and $ui.SetupError.Visibility -eq 'Visible' -and $ui.SetupNext.IsEnabled) 'An exited worker without a result reports failure and unlocks the UI'
+ }finally{$script:SetupWorker=$null;$script:SetupBusy=$false;if(Test-Path -LiteralPath $moreCompletion){Remove-Item -LiteralPath $moreCompletion}}
+ $review.Time=[datetimeoffset]::Now.AddMinutes(-6).ToString('o');Set-SetupReview $review;Update-SetupActions
 function Begin-SetupWorker([string]$mode,$data){$script:SmokeMode=$mode;$script:SmokeSelection=$data}
  $script:SmokeMode='';$ui.SetupNext.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
- Assert-SetupUI ($script:SmokeMode -eq 'Probe' -and $script:SmokeSelection.ClientIds[0] -eq 'claude-code' -and $script:SmokeSelection.Proxy -eq 'http://127.0.0.1:17890') 'Expired routed action rechecks the same selection without installing'
+ Assert-SetupUI (!$script:SmokeMode) 'An older unconfirmed result cannot start installation through a routed event'
+ $ui.ConfirmExit.IsChecked=$true;$ui.SetupNext.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+ Assert-SetupUI ($script:SmokeMode -eq 'Enable') 'An explicitly confirmed older result invokes fresh validation through enable'
  $ui.SetupHint.Text=$labels.enableBusy;Show-SetupFailure 'The exit check expired. Test and confirm again.';Update-SetupActions
  Assert-SetupUI ($ui.SetupError.Text -eq ($labels.failure+$labels.expiredHint) -and $ui.SetupHint.Text -eq $labels.expiredHint) 'Expiry failure is localized and does not leave an installing hint'
  $review.Time=[datetimeoffset]::Now.ToString('o');Set-SetupReview $review
@@ -219,6 +263,16 @@ function Begin-SetupWorker([string]$mode,$data){$script:SmokeMode=$mode;$script:
   Poll-SetupProgress
   Assert-SetupUI ($ui.SetupHint.Text.Contains($labels.verifyEgress) -and $ui.SetupHint.Text.Contains('7')) 'Running worker progress file reaches the visible setup hint'
  }finally{$script:SetupWorker=$null;Remove-Item -LiteralPath ($testProgress+'.progress.json') -ErrorAction SilentlyContinue}
+ $changedResultPath=Join-Path $root ('.state\setup-changed-review-'+[guid]::NewGuid().ToString('N')+'.json')
+ try{
+  $freshReview=$review|ConvertTo-Json -Depth 10|ConvertFrom-Json;$freshReview.Time=[datetimeoffset]::Now.ToString('o');$freshReview.Config.ExpectedIPv4='192.0.2.11'
+  Set-SetupReview $review;$ui.ConfirmExit.IsChecked=$true;$script:SetupBusy=$true
+  $script:SetupWorker=@{Process=$pending;Mode='Enable';Result=$changedResultPath;StartedAt=[datetimeoffset]::Now}
+  [IO.File]::WriteAllText($changedResultPath,(@{ok=$false;Mode='Enable';Error='Exit, client or node changed after confirmation. Review the new result first.';ReviewCandidate=$freshReview}|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
+  Poll-SetupWorker
+  Assert-SetupUI (!$script:SetupBusy -and $script:SetupStep -eq 2 -and $ui.ReviewIP.Text -eq '192.0.2.11' -and !$ui.ConfirmExit.IsChecked -and !$ui.SetupNext.IsEnabled) 'Changed fresh exit is displayed and requires another explicit confirmation'
+ }finally{$script:SetupWorker=$null;$script:SetupBusy=$false;if(Test-Path -LiteralPath $changedResultPath){Remove-Item -LiteralPath $changedResultPath}}
+ $review.Time=[datetimeoffset]::Now.ToString('o');Set-SetupReview $review
  foreach($theme in @('Dark','Light')){
   Set-PanelTheme $theme;Set-SetupSurface
   foreach($box in @($script:SetupChecks)+@($ui.PrepareRuntime,$ui.SetupUDP,$ui.ConfirmExit)){

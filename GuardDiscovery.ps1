@@ -4,6 +4,7 @@
 $script:GuardClientIds = @('claude-code','claude-desktop','codex-code','codex-desktop')
 $script:GuardProxyProcessPattern = '(?i)(^|[\\/._ -])(flclash|clash|mihomo|sing-box|singbox|clash[- ]?verge)([.]exe)?$'
 $script:GuardUnsupportedShims = @()
+. (Join-Path $PSScriptRoot 'GuardV2ray.ps1')
 
 function ConvertTo-GuardFullPath {
     param([string]$Path)
@@ -451,5 +452,8 @@ function Get-GuardDiscovery {
     $apps=New-Object Collections.Generic.List[string]
     foreach($proc in @($(if($fixture){$RunningProcesses}else{$running}))){$name='';foreach($prop in @('Name','ProcessName','ImageName')){if($proc.PSObject.Properties.Name -contains $prop -and $proc.$prop){$name=[string]$proc.$prop;break}};if($name -and $name -match $script:GuardProxyProcessPattern -and !(@($apps|Where-Object {$_ -ieq $name}).Count)){[void]$apps.Add($name)}}
     foreach($candidate in @($proxies|Where-Object {$_.Source -match '^process:'})){$n=([string]$candidate.Source -replace '^process:','') -replace ':[0-9]+$','';if($n -and !(@($apps|Where-Object {$_ -ieq $n}).Count)){[void]$apps.Add($n)}}
-    return [pscustomobject]@{Clients=@($clients);UnsupportedShims=@($unsupported);ProxyCandidates=@($proxies);FlClashDirectory=[string]$fl;PythonPath=[string]$py;ProxyApps=@($apps|Sort-Object -Unique)}
+    $v2ray=$null
+    if(!$fixture){foreach($candidate in @($proxies)){try{$runtime=Get-V2rayNRuntime $candidate.Proxy;if($runtime){$v2ray=$runtime;break}}catch{}}}
+    if($v2ray){$proxies=@($proxies|Sort-Object @{Expression={if($_.Proxy -eq $v2ray.Proxy){0}else{1}}})}
+    return [pscustomobject]@{Clients=@($clients);UnsupportedShims=@($unsupported);ProxyCandidates=@($proxies);FlClashDirectory=[string]$fl;PythonPath=[string]$py;ProxyApps=@($apps|Sort-Object -Unique);V2rayN=$v2ray}
 }

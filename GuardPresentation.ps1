@@ -1,6 +1,6 @@
 function Set-PanelTone([string]$name,[string]$tone) {
  $ink='#A2A9AF';$wash='#272D32'
- switch($tone){'pass'{$ink='#62DB98';$wash='#18372A'}'fail'{$ink='#FF757C';$wash='#45262B'}'pending'{$ink='#D3AE67';$wash='#3B3425'}}
+ switch($tone){'complete'{$ink='#62DB98';$wash='#18372A'}'pass'{$ink='#62DB98';$wash='#18372A'}'fail'{$ink='#FF757C';$wash='#45262B'}'pending'{$ink='#D3AE67';$wash='#3B3425'}}
  $state=$controls[$name+'State'];if(!$state){return}
  Set-ThemeBrush $state Foreground $ink
  if($state.Parent -is [Windows.Controls.Border]){Set-ThemeBrush $state.Parent Background $wash}
@@ -41,6 +41,13 @@ function Set-UIPresentation([string]$phase) {
  Set-ThemeBrush $controls.StatusGlyph Foreground $glyphColor
  Set-ThemeBrush $controls.StatusIconBackground Background $background
  Set-ThemeBrush $controls.StatusText Foreground $(if($phase -in @('ready','running')){'#62DB98'}elseif($phase -eq 'blocked'){'#FF757C'}else{'#E7E9EA'})
+ $controls.CoverageText.Text=switch($phase){
+  {$_ -in @('ready','running')}{if($controls.CoverageText.Text.EndsWith($labels.coverage)){$controls.CoverageText.Text}else{$labels.checkPass}}
+  'blocked'{$labels.coverageBlocked}
+  'stopped'{$labels.coverageStopped}
+  {$_ -eq 'checking' -or $_ -like 'checking-*' -or $_ -eq 'installing'}{$labels.coverageChecking}
+  default{$labels.coveragePending}
+ }
  $controls.FooterStatus.Text=$footer
  Set-ThemeBrush $controls.FooterDot Fill $dot
 }

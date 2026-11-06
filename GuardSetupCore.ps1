@@ -22,13 +22,14 @@ function Get-SetupTrace([string]$text){
 }
 function Invoke-SetupTrace([string]$proxy,[string]$url){
  Assert-SetupProxy $proxy
+ $timeout=Get-GuardTraceTimeout $null
  $curl=Join-Path $env:SystemRoot 'System32\curl.exe';$previous=$ErrorActionPreference
- try{$ErrorActionPreference='Continue';$raw=& $curl --silent --show-error --fail --ipv4 --proxy $proxy --noproxy 'localhost,127.0.0.1,::1' --connect-timeout 2 --max-time 8 $url 2>&1;$code=$LASTEXITCODE}finally{$ErrorActionPreference=$previous}
+ try{$ErrorActionPreference='Continue';$raw=& $curl --silent --show-error --fail --ipv4 --proxy $proxy --noproxy 'localhost,127.0.0.1,::1' --connect-timeout $timeout.Connect --max-time $timeout.Total $url 2>&1;$code=$LASTEXITCODE}finally{$ErrorActionPreference=$previous}
  if($code -ne 0){throw ('HTTP proxy probe failed for '+([uri]$url).Host+' (curl '+$code+'). No direct fallback was attempted.')}
  return Get-SetupTrace ($raw -join "`n")
 }
 function Get-SetupReviewHash($config){
- $review=[ordered]@{Proxy=$config.Proxy;FlClashDirectory=$config.FlClashDirectory;PythonPath=$config.PythonPath;IP=$config.ExpectedIPv4;Country=$config.ExpectedCountry;RoutingPin=$config.RoutingPin;Clients=@($config.Clients|Sort-Object Id|ForEach-Object{[ordered]@{Id=$_.Id;Path=$_.Path;Version=$_.Version;Stamps=@($_.ProgramStamps);Programs=@($_.Programs|Sort-Object -Unique)}});ProbeUrls=@($config.ProbeUrls);Domains=@($config.ProtectedDomains);UDP=[bool]$config.RequireBrowserUDP;IPv6Policy=$config.IPv6Policy}
+ $review=[ordered]@{Proxy=$config.Proxy;RoutingProvider=$config.RoutingProvider;V2rayNConfigPath=$config.V2rayNConfigPath;FlClashDirectory=$config.FlClashDirectory;PythonPath=$config.PythonPath;IP=$config.ExpectedIPv4;Country=$config.ExpectedCountry;RoutingPin=$config.RoutingPin;Clients=@($config.Clients|Sort-Object Id|ForEach-Object{[ordered]@{Id=$_.Id;Path=$_.Path;Version=$_.Version;Stamps=@($_.ProgramStamps);Programs=@($_.Programs|Sort-Object -Unique)}});ProbeUrls=@($config.ProbeUrls);Domains=@($config.ProtectedDomains);UDP=[bool]$config.RequireBrowserUDP;IPv6Policy=$config.IPv6Policy}
  $sha=[Security.Cryptography.SHA256]::Create();try{return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($review|ConvertTo-Json -Depth 15 -Compress)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
 }
 function New-SetupCandidate($selection,$discovery){
@@ -38,41 +39,52 @@ function New-SetupCandidate($selection,$discovery){
  $clients=@($discovery.Clients|Where-Object{$_.Id -in $ids -and $_.Supported -ne $false})
  if($clients.Count -ne $ids.Count){throw 'A selected client is unavailable or unsupported. Scan again.'}
  $fl=if($selection.FlClashDirectory){[string]$selection.FlClashDirectory}else{[string]$discovery.FlClashDirectory}
- foreach($file in 'config.yaml','shared_preferences.json','database.sqlite'){if(!(Test-Path -LiteralPath (Join-Path $fl $file) -PathType Leaf)){throw 'A working FlClash configuration is required. Select its configuration folder.'}}
+ $runtime=Get-V2rayNRuntime ([string]$selection.Proxy)
+ $provider=if($runtime){'v2rayN'}else{'FlClash'}
+ if($selection.RoutingProvider -eq 'v2rayN' -and !$runtime){throw 'The selected port is not a verifiable running v2rayN sing-box HTTP port.'}
+ if(!$runtime){foreach($file in 'config.yaml','shared_preferences.json','database.sqlite'){if(!(Test-Path -LiteralPath (Join-Path $fl $file) -PathType Leaf)){throw 'No supported proxy route configuration was found. Start v2rayN with sing-box or select a working FlClash folder.'}}}
  $python=Ensure-GuardPython ([string]$discovery.PythonPath) ([string]$selection.Proxy) ([bool]$selection.AllowRuntimeDownload)
  $urls=@();if(@($clients|Where-Object{$_.Kind -in @('Code','Desktop')}).Count){$urls+=@('https://api.anthropic.com/cdn-cgi/trace','https://claude.ai/cdn-cgi/trace')};if(@($clients|Where-Object{$_.Kind -in @('CodexCode','CodexDesktop')}).Count){$urls+='https://chatgpt.com/cdn-cgi/trace'}
- $config=[pscustomobject]@{SchemaVersion=3;Proxy=[string]$selection.Proxy;ExpectedIPv4='';ExpectedCountry='';ProbeTimeoutSeconds=8;CheckIntervalSeconds=5;ProbeUrls=$urls;Clients=$clients;CodePath=[string]($clients|Where-Object Kind -eq 'Code'|Select-Object -First 1).Path;DesktopPath=[string]($clients|Where-Object Kind -eq 'Desktop'|Select-Object -First 1).Path;ProtectedPrograms=@($clients|ForEach-Object{@($_.Programs)+@($_.Path)}|Sort-Object -Unique);ProtectedDomains=@(Get-SetupDomains $clients);FlClashDirectory=$fl;PythonPath=$python;RoutingPin=$null;RequireBrowserUDP=[bool]$selection.RequireBrowserUDP;IPv6Policy='PerProgram';Approval=$null}
+ $config=[pscustomobject]@{SchemaVersion=3;Proxy=[string]$selection.Proxy;ExpectedIPv4='';ExpectedCountry='';ProbeTimeoutSeconds=15;CheckIntervalSeconds=5;ProbeUrls=$urls;Clients=$clients;CodePath=[string]($clients|Where-Object Kind -eq 'Code'|Select-Object -First 1).Path;DesktopPath=[string]($clients|Where-Object Kind -eq 'Desktop'|Select-Object -First 1).Path;ProtectedPrograms=@($clients|ForEach-Object{@($_.Programs)+@($_.Path)}|Sort-Object -Unique);ProtectedDomains=@(Get-SetupDomains $clients);FlClashDirectory=$(if($runtime){''}else{$fl});RoutingProvider=$provider;V2rayNConfigPath=$(if($runtime){$runtime.ConfigPath}else{''});PythonPath=$python;RoutingPin=$null;RequireBrowserUDP=[bool]$selection.RequireBrowserUDP;IPv6Policy='PerProgram';Approval=$null}
  $inputPath=Join-Path $script:GuardRoot ('.state\setup-audit-'+[guid]::NewGuid().ToString('N')+'.json')
  [IO.File]::WriteAllText($inputPath,($config|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))
- $raw=& $python -X utf8 (Join-Path $script:GuardRoot 'GuardRouteAudit.py') $inputPath;$exit=$LASTEXITCODE
- $route=($raw -join "`n")|ConvertFrom-Json
- if($exit -ne 0 -or !$route.ok){throw ('FlClash routing is not ready: '+$route.error)}
+ if($runtime){$route=Invoke-V2rayNAudit $config}else{
+  $raw=& $python -X utf8 (Join-Path $script:GuardRoot 'GuardRouteAudit.py') $inputPath;$exit=$LASTEXITCODE
+  $route=($raw -join "`n")|ConvertFrom-Json
+  if($exit -ne 0 -or !$route.ok){throw ('FlClash routing is not ready: '+$route.error)}
+ }
  $config.RoutingPin=[pscustomobject]@{Group=$route.group;ProfileId=$route.profileId;SelectedNodeSHA256=$route.selectedNodeSHA256}
  $exitInfo=$null
  foreach($url in $urls){$observed=Invoke-SetupTrace $config.Proxy $url;if($exitInfo -and ($observed.IP -ne $exitInfo.IP -or $observed.Country -ne $exitInfo.Country)){throw 'Selected clients do not share one exit. Align routing and test again.'};$exitInfo=$observed}
  $config.ExpectedIPv4=$exitInfo.IP;$config.ExpectedCountry=$exitInfo.Country
  [IO.File]::WriteAllText($inputPath,($config|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))
- $raw=& $python -X utf8 (Join-Path $script:GuardRoot 'GuardRouteAudit.py') $inputPath;$code=$LASTEXITCODE
- $final=($raw -join "`n")|ConvertFrom-Json
- if($code -ne 0 -or !$final.ok -or $final.configSHA256 -ne $route.configSHA256){throw 'Routing changed during the exit check. Test again.'}
+ if($runtime){$final=Invoke-V2rayNAudit $config;$code=0}else{
+  $raw=& $python -X utf8 (Join-Path $script:GuardRoot 'GuardRouteAudit.py') $inputPath;$code=$LASTEXITCODE
+  $final=($raw -join "`n")|ConvertFrom-Json
+ }
+ if($code -ne 0 -or !$final.ok -or $final.configSHA256 -ne $route.configSHA256 -or ($runtime -and $final.runtimePid -ne $route.runtimePid)){throw 'Routing changed during the exit check. Test again.'}
  return [pscustomobject]@{Time=([datetimeoffset]::Now).ToString('o');Config=$config;NodeName=$route.selectedNode;RoutingSHA256=$route.configSHA256;ReviewHash=(Get-SetupReviewHash $config);Confirmed=$false;OwnerSID=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
 }
-function Assert-SetupReview($candidate,[bool]$confirmed,[string]$reviewHash){
+function Assert-SetupReview($candidate,[bool]$confirmed,[string]$reviewHash,[switch]$AllowExpired){
  if(!$confirmed){throw 'Exit confirmation is required before enabling protection.'}
  if(!$candidate.Config -or $reviewHash -notmatch '^[a-f0-9]{64}$' -or $reviewHash -ne $candidate.ReviewHash -or $reviewHash -ne (Get-SetupReviewHash $candidate.Config)){throw 'Reviewed configuration changed. Test and confirm again.'}
  $age=[datetimeoffset]::Now-[datetimeoffset]$candidate.Time
- if($age.TotalSeconds -lt -10 -or $age.TotalMinutes -gt 5){throw 'The exit check expired. Test and confirm again.'}
+ if($age.TotalSeconds -lt -10 -or (!$AllowExpired -and $age.TotalMinutes -gt 5)){throw 'The exit check expired. Test and confirm again.'}
  if($candidate.OwnerSID -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){throw 'The Windows user who reviewed the result must enable it.'}
  Assert-SetupProxy $candidate.Config.Proxy
 }
 function Enable-SetupCandidate($candidate,[bool]$confirmed,[string]$reviewHash){
- Assert-SetupReview $candidate $confirmed $reviewHash
+ Assert-SetupReview $candidate $confirmed $reviewHash -AllowExpired
  $config=$candidate.Config
  Write-GuardStatus 'setup-rechecking' ''
- $selection=[pscustomobject]@{ClientIds=@($config.Clients.Id);Proxy=$config.Proxy;FlClashDirectory=$config.FlClashDirectory;AllowRuntimeDownload=$false;RequireBrowserUDP=$config.RequireBrowserUDP}
+ $selection=[pscustomobject]@{ClientIds=@($config.Clients.Id);Proxy=$config.Proxy;RoutingProvider=$config.RoutingProvider;V2rayNConfigPath=$config.V2rayNConfigPath;FlClashDirectory=$config.FlClashDirectory;AllowRuntimeDownload=$false;RequireBrowserUDP=$config.RequireBrowserUDP}
  $discovery=Get-GuardDiscovery;$discovery.PythonPath=$config.PythonPath
  $fresh=New-SetupCandidate $selection $discovery
- if($fresh.ReviewHash -ne $reviewHash -or $fresh.RoutingSHA256 -ne $candidate.RoutingSHA256){throw 'Exit, client or node changed after confirmation. Review the new result first.'}
+ if($fresh.ReviewHash -ne $reviewHash -or $fresh.RoutingSHA256 -ne $candidate.RoutingSHA256){
+  $changed=[Exception]::new('Exit, client or node changed after confirmation. Review the new result first.');$changed.Data['FreshCandidate']=$fresh;throw $changed
+ }
+ Assert-SetupReview $fresh $confirmed $reviewHash
+ $candidate=$fresh;$config=$fresh.Config
  $config.Approval=[pscustomobject]@{Confirmed=$true;ReviewedAt=([datetimeoffset]::Now).ToString('o');ReviewHash=$reviewHash;OwnerSID=$candidate.OwnerSID}
  $approvedPath=Join-Path $script:GuardRoot ('.state\setup-approved-'+[guid]::NewGuid().ToString('N')+'.json')
  [IO.File]::WriteAllText($approvedPath,($config|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))

@@ -3,7 +3,7 @@
   "Proxy": "http://127.0.0.1:7890",
   "ExpectedIPv4": "192.0.2.10",
   "ExpectedCountry": "TW",
-  "ProbeTimeoutSeconds": 4,
+  "ProbeTimeoutSeconds": 15,
   "CheckIntervalSeconds": 10,
   "ProbeUrls": [
     "https://api.anthropic.com/cdn-cgi/trace",

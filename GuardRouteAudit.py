@@ -164,7 +164,14 @@ def audit(root, guard_config):
 if __name__ == '__main__':
     try:
         guard = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-        result = audit(Path(guard['FlClashDirectory']), guard)
+        if guard.get('RoutingProvider') == 'v2rayN':
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('guard_singbox_audit', Path(__file__).with_name('GuardSingBoxAudit.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            result = module.audit_file(guard)
+        else:
+            result = audit(Path(guard['FlClashDirectory']), guard)
         print(json.dumps(result, ensure_ascii=True))
     except Exception as exc:
         print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=True))
