@@ -10,6 +10,12 @@ $script:GuardRoot = $PSScriptRoot
 . (Join-Path $PSScriptRoot 'GuardBrowserUDP.ps1')
 $script:GuardGroup = 'ClaudeGuard-01a1169a'
 $script:GuardRemote = @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+# Bounded protected trace policy. Explicit existing total budgets remain authoritative.
+function Get-GuardTraceTimeout($config) {
+ $total=if($config -and $null -ne $config.ProbeTimeoutSeconds){[double]$config.ProbeTimeoutSeconds}else{15}
+ if($total -lt 1 -or $total -gt 15 -or $total -ne [math]::Floor($total)){throw 'Trace timeout must be an integer from 1 to 15 seconds.'}
+ return [pscustomobject]@{Connect=[math]::Min(12,$total);Total=[int]$total}
+}
 function Get-GuardConfig {
     $config = Get-Content -LiteralPath $(if($script:GuardConfigPath){$script:GuardConfigPath}else{Join-Path $script:GuardRoot 'guard-config.json'}) -Raw -Encoding UTF8 | ConvertFrom-Json
     $uri = [uri]$config.Proxy
@@ -18,7 +24,8 @@ function Get-GuardConfig {
     if($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or [ipaddress]::IsLoopback($ip)) { throw 'ExpectedIPv4 must be an explicitly approved external IPv4 address.' }
     if($config.ExpectedCountry -notmatch '^[A-Z]{2}$') { throw 'ExpectedCountry must contain two uppercase letters.' }
     if($config.PSObject.Properties.Name -contains 'RequireBrowserUDP' -and $config.RequireBrowserUDP -isnot [bool]) { throw 'RequireBrowserUDP must be a boolean.' }
-    if($config.ProbeTimeoutSeconds -lt 1 -or $config.ProbeTimeoutSeconds -gt 10 -or $config.CheckIntervalSeconds -lt 2 -or $config.CheckIntervalSeconds -gt 30) { throw 'Invalid timeout or check interval.' }
+    $null=Get-GuardTraceTimeout $config
+    if($config.CheckIntervalSeconds -lt 2 -or $config.CheckIntervalSeconds -gt 30) { throw 'Invalid timeout or check interval.' }
     $approved=@('https://api.anthropic.com/cdn-cgi/trace','https://claude.ai/cdn-cgi/trace')
     if($config.SchemaVersion -ge 3){
         $approved+=@('https://chatgpt.com/cdn-cgi/trace')
@@ -26,6 +33,8 @@ function Get-GuardConfig {
         $count=@($config.ProbeUrls).Count
         if($count -lt 1 -or $count -gt 3 -or @($config.ProbeUrls|Where-Object{$_ -notin $approved}).Count){throw 'Unexpected trace URL.'}
     }elseif(@($config.ProbeUrls).Count -ne 2 -or @($config.ProbeUrls | Where-Object {$_ -notin $approved}).Count){throw 'Unexpected trace URL.'}
+    if($config.RoutingProvider -and $config.RoutingProvider -notin @('FlClash','v2rayN')){throw 'Unsupported routing provider.'}
+    if($config.RoutingProvider -eq 'v2rayN' -and !$config.V2rayNConfigPath){throw 'No approved v2rayN generated config is recorded.'}
     return $config
 }
 function Write-GuardLog([string]$event, [string]$detail) {
@@ -77,8 +86,9 @@ function Assert-GuardProxyPort($config) {
 }
 function Assert-GuardEgress($config) {
     $probe=Get-GuardProbePath
+    $timeout=Get-GuardTraceTimeout $config
     foreach($url in $config.ProbeUrls) {
-        $args=@('--silent','--show-error','--fail','--ipv4','--noproxy','localhost,127.0.0.1,::1','--proxy',[string]$config.Proxy,'--connect-timeout','2','--max-time',[string]$config.ProbeTimeoutSeconds,[string]$url)
+        $args=@('--silent','--show-error','--fail','--ipv4','--noproxy','localhost,127.0.0.1,::1','--proxy',[string]$config.Proxy,'--connect-timeout',[string]$timeout.Connect,'--max-time',[string]$timeout.Total,[string]$url)
         $previous=$ErrorActionPreference
         try {$ErrorActionPreference='Continue'; $raw=& $probe @args 2>&1; $code=$LASTEXITCODE} finally {$ErrorActionPreference=$previous}
         if($code -ne 0){throw ('Proxy trace failed for '+([uri]$url).Host+' (curl exit '+$code+'). No direct fallback is allowed.')}

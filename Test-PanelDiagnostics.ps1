@@ -1,4 +1,5 @@
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'GuardCore.ps1')
 . (Join-Path $PSScriptRoot 'PanelDiagnostics.ps1')
 . (Join-Path $PSScriptRoot 'GuardPanel.ps1')
 $labels=Get-Content (Join-Path $PSScriptRoot 'ui-zh.json') -Raw -Encoding UTF8|ConvertFrom-Json
@@ -21,9 +22,12 @@ function Set-PanelTone($name,$tone){$script:tones[$name]=$tone}
 $observed=[pscustomobject]@{state='observed';resolvers=@('192.0.2.1')}
 $snapshot=[pscustomobject]@{DNS=[pscustomobject]@{System=$observed;Proxy=$observed};WebRTC=[pscustomobject]@{state='inconclusive'};IPReputation=[pscustomobject]@{state='observed';score=100};UDPProtection=[pscustomobject]@{ok=$true}}
 Update-PanelDiagnostics $snapshot
-Assert-Case ($tones.DNS -eq 'neutral') 'DNS resolver counts never imply leak prevention'
-Assert-Case ($tones.Reputation -eq 'neutral') 'A third-party 100 score is not a safety pass'
-Assert-Case ($tones.WebRTC -eq 'neutral') 'Empty STUN candidates do not get a green pass'
+Assert-Case ($tones.DNS -eq 'complete' -and  $controls.DNSState.Text -eq ($labels.dnsObserved -f 1,1) -and $controls.DNSMark.Text -ne [string][char]0x2713) 'Completed DNS observation is explicit and does not claim leak prevention'
+Assert-Case ($tones.Reputation -eq 'complete' -and  $controls.ReputationState.Text -eq ($labels.reputationObserved -f 100) -and $controls.ReputationMark.Text -ne [string][char]0x2713) 'Third-party score completion is explicit and never a safety pass'
+Assert-Case ($tones.WebRTC -eq 'pass' -and $controls.WebRTCState.Text -eq $labels.rtcBlocked) 'Verified UDP rule is green even when the independent STUN probe is empty'
+$snapshot.UDPProtection.ok=$false;Update-PanelDiagnostics $snapshot
+Assert-Case ($tones.WebRTC -eq 'neutral') 'Empty STUN candidates without a verified rule cannot receive green'
+$snapshot.UDPProtection.ok=$true
 Assert-Case ($controls.DNSState.ToolTip -notmatch '192\.0\.2\.1') 'Hide IP also masks resolver details'
 $snapshot.WebRTC.state='warning';Update-PanelDiagnostics $snapshot
 Assert-Case ($tones.WebRTC -eq 'fail') 'Observed WebRTC bypass remains red'
@@ -99,13 +103,31 @@ function Invoke-PanelCurlAttempt([string]$exe,[string[]]$arguments){
 }
 $script:transportCalls=@();try{$null=Invoke-PanelHttp 'https://ipinfo.io/json' $false}catch{}
 Assert-Case ($transportCalls.Count -eq 2) 'Encrypted DNS cannot redirect diagnostic retries to loopback or private addresses'
+# Production panel trace uses the startup budget; optional diagnostics stay short.
+$config|Add-Member NoteProperty ProbeTimeoutSeconds 15 -Force
+function Invoke-PanelCurlAttempt([string]$exe,[string[]]$arguments){
+ $script:transportCalls+=@([pscustomobject]@{exe=$exe;arguments=$arguments})
+ $connect=[double]$arguments[[array]::IndexOf($arguments,'--connect-timeout')+1]
+ $total=[double]$arguments[[array]::IndexOf($arguments,'--max-time')+1]
+ $code=if($connect -ge 3 -and $total -ge 13){0}else{28}
+ return [pscustomobject]@{ExitCode=$code;Text="ip=192.0.2.1`nloc=US";Milliseconds=13000}
+}
+$script:transportCalls=@();$slow=Invoke-PanelHttp 'https://claude.ai/cdn-cgi/trace' $false
+Assert-Case ($slow.Text -match 'loc=US' -and $transportCalls.Count -eq 1) 'Slow valid trace succeeds once through the configured protected route'
+$config.ProbeTimeoutSeconds=8;$timedOut=$false
+try{$null=Invoke-PanelHttp 'https://claude.ai/cdn-cgi/trace' $false}catch{$timedOut=$_.Exception.Data['CurlExitCode'] -eq 28}
+Assert-Case $timedOut 'Explicit older panel budget still rejects a timed-out trace'
+$config.ProbeTimeoutSeconds=15;$script:transportCalls=@()
+try{$null=Invoke-PanelHttp 'https://dnsleak.dev/api/new' $false}catch{}
+$budgetArgs=$transportCalls[0].arguments
+Assert-Case ($budgetArgs[[array]::IndexOf($budgetArgs,'--connect-timeout')+1] -eq '2' -and $budgetArgs[[array]::IndexOf($budgetArgs,'--max-time')+1] -eq '5') 'Optional diagnostic service keeps its independent short budget'
 $scoped=[pscustomobject]@{WebRTC=[pscustomobject]@{state='inconclusive';BrowserPath='C:\Edge\msedge.exe'};UDPProtection=[pscustomobject]@{ok=$false;programs=@([pscustomobject]@{program='C:\Edge\msedge.exe';ok=$true},[pscustomobject]@{program='C:\Codex\app.exe';ok=$false})}}
 Assert-Case (Test-PanelRTCProtection $scoped) 'Isolated Edge UDP audit is independent of unrelated Codex path'
 $scoped.UDPProtection.programs[0].ok=$false
 Assert-Case (!(Test-PanelRTCProtection $scoped)) 'Missing rule for the actual probe browser never passes'
 $scoped.UDPProtection.programs[0].ok=$true
 Update-PanelDiagnostics $scoped
-Assert-Case ($controls.WebRTCState.Text -eq $labels.rtcBlocked -and $tones.WebRTC -eq 'neutral') 'Actual browser block explains empty candidates without claiming leak-free pass'
+Assert-Case ($controls.WebRTCState.Text -eq $labels.rtcBlocked -and $tones.WebRTC -eq 'pass') 'Actual browser block is verified independently of inconclusive STUN candidates'
 $scoped|Add-Member NoteProperty DNS ([pscustomobject]@{System=[pscustomobject]@{state='observed';resolvers=@('192.0.2.1')};Proxy=[pscustomobject]@{state='inconclusive';error='DNS test-name request failed'}})
 Update-PanelDiagnostics $scoped
 Assert-Case ($controls.DNSState.Text -eq ($labels.dnsProxyUnobserved -f 1) -and $controls.DNSState.ToolTip.Contains('DNS test-name request failed')) 'Partial DNS measurement retains observed system result and proxy failure detail'
@@ -147,4 +169,34 @@ $script:dnsMode='ok'
 function Invoke-PanelCurl([string]$url,[bool]$direct){if($url -like 'https://dnsleak.dev/*'){return Invoke-PanelHttp $url $direct};[pscustomobject]@{Text='{"dns_servers":[]}'}}
 $integrated=Invoke-PanelDNS $false
 Assert-Case ($integrated.state -eq 'observed' -and $integrated.source -eq 'dnsleak.dev' -and $integrated.previousSource -eq 'ip.net.coffee') 'Actual panel DNS caller uses the authoritative fallback when primary observes nothing'
+# Regression: Windows privacy changes must not wait on slow network diagnostics.
+$controls.LocationState=[pscustomobject]@{Text='';ToolTip=''}
+$script:userConsent='Allow';$script:machineConsent='Deny'
+function Get-ItemProperty {param($LiteralPath,$Name,$ErrorAction) [pscustomobject]@{Value=$(if($LiteralPath -like 'HKCU:*'){$script:userConsent}else{$script:machineConsent})}}
+Update-LocalPanelLocation -Force
+Assert-Case ($controls.LocationState.Text -eq $labels.locationDenied -and $tones.Location -eq 'pass') 'Machine location denial overrides a user allow and stale network snapshots'
+$script:userConsent='Deny';$script:machineConsent='Allow';Update-LocalPanelLocation -Force
+Assert-Case ($controls.LocationState.Text -eq $labels.locationDenied) 'User location denial remains effective with machine consent enabled'
+$script:userConsent='Allow';Update-LocalPanelLocation -Force
+Assert-Case ($controls.LocationState.Text -eq $labels.locationAllowed -and $tones.Location -eq 'fail') 'Location is enabled only when both Windows consent scopes allow'
+$script:userConsent=$null;Update-LocalPanelLocation -Force
+Assert-Case ($controls.LocationState.Text -eq $labels.notTested -and $tones.Location -eq 'neutral') 'Unreadable location consent is not invented as on or off'
+Remove-Item Function:\Get-ItemProperty
+# Regression: read the real worker's atomically replaced file while it publishes.
+# The old Get-Content reader denied replacement and terminated the monitoring worker.
+$tokens=$null;$parseErrors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Get-PanelSnapshot.ps1'),[ref]$tokens,[ref]$parseErrors)
+$writeSnapshot=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Write-PanelSnapshot'},$true).Extent.Text
+New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot '.state') -Force|Out-Null
+$ioPath=Join-Path $PSScriptRoot ('.state\snapshot-io-'+[guid]::NewGuid().ToString('N')+'.json')
+[IO.File]::WriteAllText($ioPath,'{"Time":"initial","sequence":0}')
+$writer=[PowerShell]::Create()
+$writer.AddScript('param($SnapshotPath) $ErrorActionPreference="Stop";'+$writeSnapshot+'; $snapshot=[pscustomobject]@{Time="";sequence=0;padding=("x"*15000)};for($i=0;$i -lt 750;$i++){$snapshot.sequence=$i;Write-PanelSnapshot $snapshot};750').AddArgument($ioPath)|Out-Null
+$handle=$writer.BeginInvoke();$reads=0
+try{
+ do{try{$value=Read-PanelJson $ioPath;if($null -eq $value.sequence){throw 'Partial snapshot was read'};$reads++}catch [IO.IOException]{}}while(!$handle.IsCompleted -or $reads -lt 250)
+ $published=$writer.EndInvoke($handle)
+ if($writer.HadErrors){throw (($writer.Streams.Error|ForEach-Object ToString)-join "`n")}
+ Assert-Case ($published[0] -eq 750 -and $reads -ge 250) 'Real worker publishes 750 atomic snapshots without reader sharing violations or partial JSON'
+}finally{$writer.Dispose();foreach($ownPath in @($ioPath,($ioPath+'.tmp'))){if(Test-Path -LiteralPath $ownPath){Remove-Item -LiteralPath $ownPath -Force}}}
 Write-Output ('Diagnostic tests passed: '+$count)
