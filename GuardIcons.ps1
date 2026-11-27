@@ -32,7 +32,7 @@ function Set-GuardActionContent($button,[string]$name,[string]$text){
  $button.Content=$row
 }
 function Initialize-GuardIcons {
- foreach($pair in @(@('InstallButton','sliders-horizontal'),@('CloseButton','x'),@('CloseSetup','x'),@('CompactButton','minimize-2'),@('WindowTopmost','pin'))){
+ foreach($pair in @(@('InstallButton','sliders-horizontal'),@('CloseButton','x'),@('MinimizeButton','minus'),@('CloseSetup','x'),@('CompactButton','minimize-2'),@('WindowTopmost','pin'))){
   Set-GuardButtonIcon ($window.FindName($pair[0])) $pair[1]
  }
  $check=$window.FindName('CheckButton');if($check){Set-GuardActionContent $check 'refresh-cw' ([string]$check.Content)}

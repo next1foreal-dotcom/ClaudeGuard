@@ -5,8 +5,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.0.11'
-$AssemblyVersion = '1.0.11.0'
+$Version = '1.0.19'
+$AssemblyVersion = '1.0.19.0'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $RepoRoot 'dist' }
 
@@ -106,6 +106,8 @@ $payload = @(
     'GuardPresentation.ps1'
     'GuardRouteAudit.py'
     'GuardRouting.ps1'
+    'GuardV2ray.ps1'
+    'GuardSingBoxAudit.py'
     'GuardRuntime.ps1'
     'GuardSetup.ps1'
     'GuardSetup.xaml'

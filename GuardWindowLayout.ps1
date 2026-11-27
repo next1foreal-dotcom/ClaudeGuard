@@ -18,6 +18,7 @@ function Set-CompactDiagnostics([bool]$compact){
  $window.FindName('ProtectionGroup').Margin=if($compact){'0,6,0,4'}else{'0,10,0,8'}
 }
 function Update-AdaptiveWindowLayout([double]$width,[double]$height) {
+ foreach($tab in $script:ClientTabs){$tab.Width=if($width -lt 460){46}else{52}}
  $mode=if($height -lt $script:WindowMetrics.BreakpointHeight){'Widget'}else{'Panel'}
  if($mode -eq $script:AdaptiveMode){return}
  $script:AdaptiveMode=$mode

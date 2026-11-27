@@ -11,7 +11,9 @@ function Test-PanelPublicIPv4([string]$value) {
 }
 function Invoke-PanelHttp([string]$url,[bool]$direct) {
  $exe=if($direct){Join-Path $env:SystemRoot 'System32\curl.exe'}else{Get-GuardProbePath}
- $base=@('--silent','--show-error','--fail','--ipv4','--connect-timeout','2','--max-time','5','--max-filesize','1048576')
+ $timeout=[pscustomobject]@{Connect=2;Total=5}
+ if(!$direct -and $url -in @('https://api.anthropic.com/cdn-cgi/trace','https://claude.ai/cdn-cgi/trace','https://chatgpt.com/cdn-cgi/trace')){$timeout=Get-GuardTraceTimeout $config}
+ $base=@('--silent','--show-error','--fail','--ipv4','--connect-timeout',[string]$timeout.Connect,'--max-time',[string]$timeout.Total,'--max-filesize','1048576')
  if($direct){$base+=@('--noproxy','*')}else{$base+=@('--proxy',[string]$config.Proxy,'--noproxy','localhost,127.0.0.1,::1')}
  if($url -match '^https://dnsleak\.dev/api/'){$base+=@('-H','Accept: application/json')}
  $attempt=Invoke-PanelCurlAttempt $exe ($base+@($url));$elapsed=$attempt.Milliseconds

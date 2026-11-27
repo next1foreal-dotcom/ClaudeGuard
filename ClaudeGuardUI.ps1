@@ -17,7 +17,7 @@ $reader=New-Object Xml.XmlNodeReader $xml
 $window=[Windows.Markup.XamlReader]::Load($reader)
 $appIcon=Join-Path $root 'assets\ClaudeGuard.ico';if(Test-Path -LiteralPath $appIcon){$window.Icon=[Windows.Media.Imaging.BitmapFrame]::Create([Uri]$appIcon)}
 $controls=@{}
-foreach($name in 'StatusText','StageText','Progress','IpText','CoverageText','ChecksText','LastChecked','Details','HideIP','ClientChoice','InstallButton','CheckButton','StartButton','WindowTopmost','CloseButton','StatusGlyph','StatusIconBackground','FooterStatus','FooterDot','CountryText','ComponentState','ComponentMark','FirewallState','FirewallMark','RoutingState','RoutingMark','EgressState','EgressMark','DirectIpText','DirectCountryText','ProxyLatencyText','ClaudeReachState','ClaudeReachMark','DNSState','DNSMark','WebRTCState','WebRTCMark','ReputationState','ReputationMark','TimezoneState','BrowserTimezoneState','ExitTimezoneState','LanguageState','LocationState'){$controls[$name]=$window.FindName($name)}
+foreach($name in 'StatusText','StageText','Progress','IpText','CoverageText','ChecksText','LastChecked','Details','HideIP','ClientChoice','InstallButton','CheckButton','StartButton','WindowTopmost','CloseButton','MinimizeButton','StatusGlyph','StatusIconBackground','FooterStatus','FooterDot','CountryText','ComponentState','ComponentMark','FirewallState','FirewallMark','RoutingState','RoutingMark','EgressState','EgressMark','DirectIpText','DirectCountryText','ProxyLatencyText','ClaudeReachState','ClaudeReachMark','DNSState','DNSMark','WebRTCState','WebRTCMark','ReputationState','ReputationMark','TimezoneState','BrowserTimezoneState','ExitTimezoneState','LanguageState','LocationState'){$controls[$name]=$window.FindName($name)}
 $script:ClientTabs=@();$script:LastGuardVerifiedTime=$null;$script:backend=$null;$script:mode='';$script:statePath=$null;$script:stopPath=$null;$script:seenTime='';$script:ready=$false;$script:lastPhase='unknown';$script:UIBusy=$false;$script:StopRequested=$false
 . (Join-Path $root 'GuardTheme.ps1')
 Restore-PanelTheme
@@ -55,6 +55,19 @@ function Set-Busy([bool]$busy) {
 
  foreach($tab in $script:ClientTabs){$tab.IsEnabled=!$busy}
  $controls.Progress.Visibility=if($busy -and $script:lastPhase -ne 'running'){'Visible'}else{'Collapsed'}
+}
+function Reload-UIConfiguration {
+ $fresh=Read-PanelJson (Join-Path $root 'guard-config.json')
+ if($fresh.SchemaVersion -ne $config.SchemaVersion){throw 'Configuration schema changed. Reopen configuration.'}
+ if($fresh.SchemaVersion -ge 3){
+  # Keep the displayed client identities/order while replacing their inventory objects.
+  $ids=@($config.Clients|ForEach-Object Id)
+  if(@($fresh.Clients).Count -ne $ids.Count -or @($fresh.Clients|Where-Object {$_.Id -notin $ids}).Count -or @($fresh.Clients.Id|Sort-Object -Unique).Count -ne $ids.Count){throw 'Selected clients changed. Reopen configuration.'}
+  $fresh.Clients=@(foreach($id in $ids){$fresh.Clients|Where-Object Id -eq $id})
+ }
+ $script:config=$fresh
+ Update-ClientCaption
+ Refresh-IP
 }
 function Begin-Backend([string]$mode) {
  if($script:backend -and !$script:backend.HasExited){return}
@@ -135,6 +148,7 @@ $window.Add_SizeChanged({param($sender,$e)
 $window.Add_StateChanged({Sync-WindowCorners})
 
 
+$controls.MinimizeButton.Add_Click({$window.WindowState='Minimized'})
 $controls.CloseButton.Add_Click({$window.Close()})
 $controls.WindowTopmost.Add_Checked({$window.Topmost=$true;Set-GuardButtonIcon $controls.WindowTopmost 'pin'})
 $controls.WindowTopmost.Add_Unchecked({$window.Topmost=$false;Set-GuardButtonIcon $controls.WindowTopmost 'pin-off'})
@@ -163,11 +177,10 @@ $controls.StartButton.Add_Click({if($script:UIBusy -and $script:mode -eq 'Launch
 
 $timer=New-Object Windows.Threading.DispatcherTimer
 $timer.Interval=[TimeSpan]::FromMilliseconds(500)
-$timer.Add_Tick({
- Poll-PanelWorker
+function Poll-Backend {
  if(!$script:backend){return}
  if($script:statePath -and (Test-Path -LiteralPath $script:statePath)){
-  try {$state=Get-Content -LiteralPath $script:statePath -Raw -Encoding UTF8|ConvertFrom-Json
+  try {$state=Read-PanelJson $script:statePath
    if($state.MonitorPid -eq $script:backend.Id -and $state.Time -ne $script:seenTime){
     $script:seenTime=$state.Time;$script:lastPhase=$state.Phase;Set-UIPresentation $state.Phase
     if($state.Phase -in @('ready','running')){$script:LastGuardVerifiedTime=[datetimeoffset]$state.Time}
@@ -186,12 +199,21 @@ $timer.Add_Tick({
  }
  if($script:backend.HasExited){
   $script:backend.WaitForExit();$script:LastBackendExitCode=$script:backend.ExitCode
-  if($script:mode -eq 'Install'){$controls.StatusText.Text=if($script:backend.ExitCode -eq 0){$labels.installDone}else{$labels.blocked};$script:ready=$false}
+  if($script:mode -eq 'Install'){
+   $controls.StatusText.Text=if($script:backend.ExitCode -eq 0){$labels.installDone}else{$labels.blocked};$script:ready=$false
+   if($script:backend.ExitCode -ne 0){$script:lastPhase='blocked';Set-UIPresentation 'blocked'}
+  }
   elseif($script:mode -eq 'Check' -and $script:backend.ExitCode -eq 0 -and $script:lastPhase -eq 'ready'){$script:ready=$true}
   elseif($script:lastPhase -notin @('blocked','stopped')){$controls.StatusText.Text=$labels.blocked;$controls.StageText.Text=$labels.exitHint;$script:ready=$false;$script:lastPhase='blocked';Set-UIPresentation 'blocked'}
-  [IO.File]::WriteAllText((Join-Path $root '.state\ui-last-backend.json'),([pscustomobject]@{Time=(Get-Date).ToString('o');Mode=$script:mode;ExitCode=$script:LastBackendExitCode;Phase=$script:lastPhase;Ready=$script:ready}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));Set-Busy $false;$script:backend=$null; if($script:PanelSnapshot){Apply-PanelSnapshot $script:PanelSnapshot}
+  [IO.File]::WriteAllText((Join-Path $root '.state\ui-last-backend.json'),([pscustomobject]@{Time=(Get-Date).ToString('o');Mode=$script:mode;ExitCode=$script:LastBackendExitCode;Phase=$script:lastPhase;Ready=$script:ready}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));$checkAfterInstall=($script:mode -eq 'Install' -and $script:LastBackendExitCode -eq 0)
+  $finished=$script:backend;$script:backend=$null;$finished.Dispose()
+  if($checkAfterInstall){
+   try{Reload-UIConfiguration;Request-PanelRefresh;Begin-Backend 'Check'}
+   catch{$script:ready=$false;$script:lastPhase='blocked';Set-UIPresentation 'blocked';$controls.StatusText.Text=$labels.blocked;$controls.Details.Text=$_.Exception.Message;Set-Busy $false}
+  }else{Set-Busy $false;if($script:PanelSnapshot){Apply-PanelSnapshot $script:PanelSnapshot}}
  }
-})
+}
+$timer.Add_Tick({Poll-PanelWorker;Update-LocalPanelLocation;Poll-Backend})
 $window.Add_Closing({param($sender,$e)
  if($script:backend -and !$script:backend.HasExited -and $script:mode -eq 'Launch'){
   $answer=[Windows.MessageBox]::Show($labels.closeQuestion,$labels.closeTitle,'YesNo','Question')
@@ -206,6 +228,115 @@ Refresh-IP
 Update-MainAction
 Set-UIPresentation 'unknown'
 if($UiSmokeTest){
+ $regressionChecks=0
+ # A freshly published snapshot can still contain a pre-install cached path result.
+ $savedGuardTime=$script:LastGuardVerifiedTime;$savedPathSnapshot=$script:PanelSnapshot
+ $guardTime=[datetimeoffset]::Now
+ $pathSample=[pscustomobject]@{Time=$guardTime.AddSeconds(1).ToString('o');Proxy=[pscustomobject]@{ok=$true;matchesPin=$true;ip=$config.ExpectedIPv4;Time=$guardTime.AddSeconds(1).ToString('o')};Direct=[pscustomobject]@{ok=$false};UDPProtection=[pscustomobject]@{ok=$true};DNS=[pscustomobject]@{Paths=[pscustomobject]@{state='warning';Time=$guardTime.AddMinutes(-2).ToString('o');IPv4=[pscustomobject]@{state='warning'}}};Environment=[pscustomobject]@{location='Deny'};WebRTC=[pscustomobject]@{state='inconclusive'};Components=[pscustomobject]@{ok=$true}}
+ try{
+  $script:LastGuardVerifiedTime=$guardTime;$script:lastPhase='ready';$script:ready=$true;Set-Busy $false;Set-UIPresentation 'ready'
+  Apply-PanelSnapshot $pathSample
+  if(!$script:ready -or !$controls.StartButton.IsEnabled -or $controls.ComponentState.Text -ne $labels.checkPass -or $controls.FirewallState.Text -ne $labels.checkPass -or $controls.RoutingState.Text -ne $labels.checkPass -or $controls.EgressState.Text -ne $labels.checkPass){throw 'A cached pre-install path warning overrode a newer complete Guard verification.'};$regressionChecks++
+  if($pathSample.DNS.Paths.state -ne 'warning' -or !$controls.DNSState.ToolTip.Contains($labels.pathBypass)){throw 'Historical path evidence was erased rather than retained.'};$regressionChecks++
+  foreach($pathTime in @($guardTime.ToString('o'),$guardTime.AddSeconds(1).ToString('o'),$null,'not-a-time')){
+   $pathSample.DNS.Paths.Time=$pathTime;$script:LastGuardVerifiedTime=$guardTime;$script:lastPhase='ready';$script:ready=$true;Set-Busy $false;Set-UIPresentation 'ready'
+   Apply-PanelSnapshot $pathSample
+   if($script:ready -or $controls.StartButton.IsEnabled -or $controls.StageText.Text -ne $labels.networkPathWarning){throw 'A new or undated path warning failed to block launch.'}
+  };$regressionChecks++
+  $pathSample.DNS.Paths.Time=$guardTime.AddMinutes(-2).ToString('o');$script:LastGuardVerifiedTime=$null;$script:lastPhase='unknown';$script:ready=$true;Set-Busy $false
+  Apply-PanelSnapshot $pathSample
+  if($script:ready -or $controls.StartButton.IsEnabled){throw 'Path warning without a successful full verification was bypassed.'};$regressionChecks++
+ }finally{
+  $script:LastGuardVerifiedTime=$savedGuardTime;$script:PanelSnapshot=$savedPathSnapshot;$script:ready=$false;$script:lastPhase='unknown';Set-Busy $false;Set-UIPresentation 'unknown'
+ }
+ # Exercise the production polling/start functions, replacing only the process boundary.
+ $savedRoot=$root;$savedConfig=$config;$savedSnapshot=$script:PanelSnapshot;$savedSelection=$controls.ClientChoice.SelectedIndex;$savedRefreshPath=$script:PanelRefreshPath
+ $fixtureRoot=Join-Path ([IO.Path]::GetTempPath()) ('ClaudeGuard completion '+[guid]::NewGuid().ToString('N'))
+ $null=New-Item -ItemType Directory -Path (Join-Path $fixtureRoot '.state') -Force
+ $script:CompletionStarts=@();$script:CompletionDisposals=0
+ function New-CompletionProcess([bool]$exited,[int]$code){
+  $process=[pscustomobject]@{HasExited=$exited;ExitCode=$code;Id=987654;Handle=[IntPtr]1}
+  $process|Add-Member ScriptMethod WaitForExit {}
+  $process|Add-Member ScriptMethod Dispose {$script:CompletionDisposals++}
+  return $process
+ }
+ function Start-Process {
+  param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle,$RedirectStandardOutput,$RedirectStandardError,[switch]$PassThru)
+  if($script:backend){throw 'Previous worker was not released before starting Check'}
+  $script:CompletionStarts+=@($ArgumentList)
+  $script:CompletionRefreshAtStart=(Test-Path -LiteralPath $script:PanelRefreshPath)
+  return New-CompletionProcess $false 0
+ }
+ try{
+  $script:root=$fixtureRoot;$script:PanelSnapshot=$null;$script:PanelRefreshPath=Join-Path $fixtureRoot '.state\refresh.signal'
+  $controls.ClientChoice.SelectedIndex=1
+  $selectedKind=if($config.SchemaVersion -ge 3){$config.Clients[1].Kind}else{'Desktop'}
+  $selectedId=if($config.SchemaVersion -ge 3){$config.Clients[1].Id}else{''}
+  $fresh=$config|ConvertTo-Json -Depth 20|ConvertFrom-Json
+  $fresh|Add-Member NoteProperty CompletionFixtureRevision 2 -Force
+  if($fresh.SchemaVersion -ge 3){$fresh.Clients=@($fresh.Clients|Sort-Object Id -Descending)}
+  [IO.File]::WriteAllText((Join-Path $root 'guard-config.json'),($fresh|ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+  $script:backend=New-CompletionProcess $true 0;$script:mode='Install';$script:lastPhase='setup-awaiting-admin';$script:statePath=$null;$script:ready=$false;Set-Busy $true
+  $controls.Details.Text='old failure'
+  Poll-Backend
+  if($script:CompletionStarts.Count -ne 1 -or $script:mode -ne 'Check'){throw 'Successful Install did not automatically start exactly one complete Check.'};$regressionChecks++
+  if(!$script:CompletionRefreshAtStart -or (Get-Content -LiteralPath $script:PanelRefreshPath -Raw) -ne 'refresh'){throw 'Successful Install did not request real diagnostic refresh before starting Check.'};$regressionChecks++
+  if($script:ready -or $controls.StartButton.IsEnabled -or !$script:UIBusy -or $controls.Details.Text){throw 'Installation granted readiness before the fresh Check.'};$regressionChecks++
+  if($script:CompletionDisposals -ne 1 -or $config.CompletionFixtureRevision -ne 2 -or $script:CompletionStarts[0] -notmatch ('-Client '+[regex]::Escape($selectedKind)+' ')){throw 'Check reused old configuration or another selected client.'}
+  if($config.SchemaVersion -ge 3 -and $config.Clients[$controls.ClientChoice.SelectedIndex].Id -ne $selectedId){throw 'Client identity changed after configuration refresh.'};$regressionChecks++
+  Poll-Backend;Poll-Backend
+  if($script:CompletionStarts.Count -ne 1){throw 'Repeated timer polls started extra Checks.'};$regressionChecks++
+  [IO.File]::WriteAllText($script:statePath,([pscustomobject]@{MonitorPid=$script:backend.Id;Time=[datetimeoffset]::Now.ToString('o');Phase='ready';Detail='';ProtectedPrograms=2}|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+  $script:backend.HasExited=$true;Poll-Backend
+  if(!$script:ready -or !$controls.StartButton.IsEnabled -or $controls.ComponentState.Text -ne $labels.checkPass -or $controls.FirewallState.Text -ne $labels.checkPass -or $controls.RoutingState.Text -ne $labels.checkPass -or $controls.EgressState.Text -ne $labels.checkPass){throw 'Fresh complete Check did not release all four rows and start.'};$regressionChecks++
+  Poll-Backend;if($script:CompletionStarts.Count -ne 1){throw 'Completed follow-up Check restarted itself.'}
+  Remove-Item -LiteralPath $script:PanelRefreshPath
+  foreach($exitCode in @(1,1223)){
+   $script:backend=New-CompletionProcess $true $exitCode;$script:mode='Install';$script:lastPhase='setup-awaiting-admin';$script:statePath=$null;Set-Busy $true
+   Poll-Backend
+   if($script:CompletionStarts.Count -ne 1 -or $script:ready -or $controls.StartButton.IsEnabled -or !$controls.CheckButton.IsEnabled -or !$controls.InstallButton.IsEnabled -or $script:lastPhase -ne 'blocked'){throw 'Failed or canceled Install triggered Check or left no retry.'}
+   if(Test-Path -LiteralPath $script:PanelRefreshPath){throw 'Failed Install requested diagnostic refresh continuation.'}
+  };$regressionChecks++
+  foreach($case in @(@{Code=1;Phase='ready'},@{Code=0;Phase='checking-egress'})){
+   $script:backend=New-CompletionProcess $true $case.Code;$script:mode='Check';$script:lastPhase=$case.Phase;$script:statePath=$null;$script:ready=$false;Set-Busy $true
+   Poll-Backend
+   if($script:ready -or $controls.StartButton.IsEnabled -or $script:lastPhase -ne 'blocked' -or $script:CompletionStarts.Count -ne 1){throw 'Failed or incomplete follow-up Check permitted launch.'}
+  };$regressionChecks++
+  [IO.File]::WriteAllText((Join-Path $root 'guard-config.json'),'{invalid',[Text.UTF8Encoding]::new($false))
+  $script:backend=New-CompletionProcess $true 0;$script:mode='Install';$script:lastPhase='setup-awaiting-admin';$script:statePath=$null;Set-Busy $true
+  Poll-Backend
+  if($script:CompletionStarts.Count -ne 1 -or $script:backend -or $script:ready -or $script:lastPhase -ne 'blocked' -or !$controls.CheckButton.IsEnabled -or !$controls.Details.Text){throw 'Unreadable updated configuration reused the stale approved snapshot.'};$regressionChecks++
+ }finally{
+  Remove-Item Function:Start-Process
+  $script:root=$savedRoot;$script:config=$savedConfig;$script:PanelRefreshPath=$savedRefreshPath;$script:PanelSnapshot=$savedSnapshot;$controls.ClientChoice.SelectedIndex=$savedSelection
+  $script:backend=$null;$script:statePath=$null;$script:mode='';$script:ready=$false;$script:lastPhase='unknown';Set-Busy $false
+  $resolvedFixture=[IO.Path]::GetFullPath($fixtureRoot);$tempPrefix=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
+  if(!$resolvedFixture.StartsWith($tempPrefix,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path $resolvedFixture -Leaf) -notmatch '^ClaudeGuard completion [0-9a-f]{32}$'){throw 'Unexpected completion fixture cleanup path'}
+  Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+ }
+ $controls.CoverageText.Text=$labels.coverageChecking;Set-UIPresentation 'checking-components';Set-UIPresentation 'blocked'
+ if($controls.CoverageText.Text -eq $labels.coverageChecking){throw 'Blocked verification still claims checking.'};$regressionChecks++
+ Set-UIPresentation 'ready';Set-UIPresentation 'stopped'
+ if($controls.CoverageText.Text -eq $labels.coverageChecking -or !$controls.CoverageText.Text){throw 'Stopped verification summary is missing.'};$regressionChecks++
+ $minimize=$window.FindName('MinimizeButton')
+ if(!$minimize -or $minimize.Visibility -ne 'Visible' -or $minimize.Parent -ne $controls.CloseButton.Parent){throw 'No visible caption minimize control.'}
+ $script:ready=$false;$savedWidth=$window.Width;$savedHeight=$window.Height
+ $minimize.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+ if($window.WindowState -ne 'Minimized' -or $script:ready){throw 'Caption minimize did not minimize or changed launch permission.'}
+ $window.FindName('CompactButton').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+ if($window.WindowState -ne 'Normal' -or $script:AdaptiveMode -ne 'Widget'){throw 'Compact toggle did not restore a normal small window.'}
+ $window.Width=$savedWidth;$window.Height=$savedHeight;Update-AdaptiveWindowLayout $savedWidth $savedHeight;$regressionChecks++
+ $diagnosticFixture=[pscustomobject]@{DNS=[pscustomobject]@{System=[pscustomobject]@{state='observed';resolvers=@('192.0.2.1')};Proxy=[pscustomobject]@{state='observed';resolvers=@('198.51.100.1')}};WebRTC=[pscustomobject]@{state='inconclusive';BrowserPath='C:\Fixture\msedge.exe'};IPReputation=[pscustomobject]@{state='observed';score=97};UDPProtection=[pscustomobject]@{programs=@([pscustomobject]@{program='C:\Fixture\msedge.exe';ok=$true})}}
+ foreach($theme in @('Dark','Light')){
+  Set-PanelTheme $theme;Update-PanelDiagnostics $diagnosticFixture
+  foreach($name in @('DNS','WebRTC','Reputation')){ $color=$controls[$name+'State'].Foreground.Color;if($color.G -le $color.R -or $color.G -le $color.B){throw ('Completed scoped result is still gray: '+$name+' '+$theme)} }
+  foreach($name in @('DNS','Reputation')){if($controls[$name+'Mark'].Text -eq [string][char]0x2713){throw 'An informational result was marked as protection passed.'}}
+  if($controls.WebRTCState.Text -ne $labels.rtcBlocked -or $controls.WebRTCMark.Text -ne [string][char]0x2713){throw 'Verified UDP rule was not distinguished from STUN evidence.'}
+  $diagnosticFixture.UDPProtection.programs[0].ok=$false;Update-PanelDiagnostics $diagnosticFixture
+  $color=$controls.WebRTCState.Foreground.Color;if(($color.G -gt $color.R -and $color.G -gt $color.B) -or $controls.WebRTCState.Text -ne $labels.inconclusive){throw 'Empty unprotected STUN probe received a green result.'}
+  $diagnosticFixture.UDPProtection.programs[0].ok=$true;$regressionChecks+=4
+ }
+ Set-PanelTheme 'Dark';Set-UIPresentation 'unknown'
  if($config.SchemaVersion -ge 3){
   if($controls.ClientChoice.Visibility -ne 'Collapsed' -or $script:ClientTabs.Count -ne @($config.Clients).Count -or $modeCode.Visibility -ne 'Collapsed'){throw 'Protected clients did not retain direct tabs.'}
   foreach($tab in $script:ClientTabs){if(![System.Windows.Shell.WindowChrome]::GetIsHitTestVisibleInChrome($tab)){throw 'Client tab cannot receive caption input.'}}
@@ -219,9 +350,9 @@ if($UiSmokeTest){
    foreach($tab in $script:ClientTabs){$point=$tab.TranslatePoint([Windows.Point]::new(0,0),$window.Content);if($point.X -lt 0 -or $point.X+$tab.ActualWidth -gt $toolbarStart -or $point.Y+$tab.ActualHeight -gt 55){throw 'Direct client tabs overlap caption actions.'}}
    $bitmap=[Windows.Media.Imaging.RenderTargetBitmap]::new($width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32);$bitmap.Render($window.Content);$encoder=[Windows.Media.Imaging.PngBitmapEncoder]::new();$encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap));$file=[IO.File]::Create((Join-Path $root ('.state\client-tabs-'+$theme+'-'+$width+'x'+$height+'.png')));try{$encoder.Save($file)}finally{$file.Dispose()}
   }}
-  [pscustomobject]@{Passed=9;Failed=0;SelectedClients=$script:ClientTabs.Count;SchemaVersion=3;Layouts=4;NetworkRequests=$false}|ConvertTo-Json;return
+  [pscustomobject]@{Passed=(9+$regressionChecks);Failed=0;SelectedClients=$script:ClientTabs.Count;SchemaVersion=3;Layouts=4;NetworkRequests=$false}|ConvertTo-Json;return
  }
- $checks=New-Object Collections.Generic.List[string]
+ $checks=New-Object Collections.Generic.List[string];$checks.Add(('Status/window regression checks: '+$regressionChecks))
  if($controls.Values -contains $null){throw 'Missing named control.'};$checks.Add('All existing and redesigned controls are connected')
  Set-UIPresentation 'checking-firewall'
  if($controls.ComponentState.Text -ne $labels.checkPass -or $controls.FirewallState.Text -ne $labels.checkActive -or $controls.EgressState.Text -ne $labels.checkPending){throw 'Partial progress display is incorrect.'};$checks.Add('Only completed checks show passed')
@@ -272,7 +403,7 @@ if($UiSmokeTest){
  $sample.Proxy.matchesPin=$false;Apply-PanelSnapshot $sample;Assert-FailTone $controls.ClaudeReachState;Assert-FailTone $controls.StatusText;$checks.Add('New egress failure makes both row and header red')
  $sample.Proxy.matchesPin=$true;$sample.DNS.System.state='failed';Apply-PanelSnapshot $sample;Assert-FailTone $controls.DNSState;$checks.Add('A failed nested DNS probe makes the DNS status red')
  $sample.DNS.System.state='observed';$sample.WebRTC.state='warning';Apply-PanelSnapshot $sample;Assert-FailTone $controls.WebRTCState;$checks.Add('An observed browser bypass is visibly red')
- $sample.WebRTC.state='inconclusive';$sample.UDPProtection.ok=$true;Apply-PanelSnapshot $sample;foreach($name in @('WebRTC','DNS','Reputation')){if($controls[$name+'Mark'].Text -eq [string][char]0x2713){throw 'An observation was incorrectly shown as a safety pass.'}};$checks.Add('Empty STUN, DNS counts and third-party score remain neutral')
+ $sample.WebRTC.state='inconclusive';$sample.UDPProtection.ok=$true;Apply-PanelSnapshot $sample;foreach($name in @('WebRTC','DNS','Reputation')){Assert-PassTone $controls[$name+'State']};foreach($name in @('DNS','Reputation')){if($controls[$name+'Mark'].Text -eq [string][char]0x2713){throw 'An informational result was marked as protection passed.'}};$checks.Add('Completed observations are green; only the verified UDP rule receives a protection check')
  $sample.DNS|Add-Member NoteProperty Paths ([pscustomobject]@{state='warning';IPv4=[pscustomobject]@{state='warning'}})
  $script:ready=$true;$controls.StartButton.IsEnabled=$true;Apply-PanelSnapshot $sample
  if($script:ready -or $controls.StartButton.IsEnabled){throw 'Observed protected direct access did not block launch.'};Assert-FailTone $controls.ClaudeReachState;$checks.Add('Owned-probe direct success invalidates launch and appears red')
@@ -362,10 +493,10 @@ if($UiSmokeTest){
  $script:ready=$true;$controls.StartButton.IsEnabled=$true;Apply-PanelSnapshot $sample
  if($script:ready -or $controls.StartButton.IsEnabled -or $controls.ComponentMark.Text -ne '!' -or $controls.ComponentState.Text -ne $labels.componentsChanged){throw 'Idle component update did not block launch and display refresh protection.'}
  $checks.Add('Background component changes block start and visibly request protection update')
- if($window.FindName('StopButton') -or $window.FindName('MaximizeButton') -or $window.FindName('MinimizeButton')){throw 'Redundant standalone action remains.'}
+ if($window.FindName('StopButton') -or $window.FindName('MaximizeButton')){throw 'Redundant standalone action remains.'}
  if($controls.InstallButton.Parent -ne $controls.CloseButton.Parent -or $settingsMenu.Items.Count -ne 4){throw 'Settings lost an existing action during consolidation.'}
  $checks.Add('Settings remain accessible and redundant window or stop actions are consolidated')
- foreach($name in 'ThemeButton','CompactButton','CloseButton','InstallButton','WindowTopmost'){
+ foreach($name in 'ThemeButton','CompactButton','CloseButton','MinimizeButton','InstallButton','WindowTopmost'){
   $control=$window.FindName($name);if($control.Content -isnot [Windows.Controls.Viewbox]){throw ('Font glyph remains: '+$name)}
  }
  $controls.DNSMark.Text='!';$statusPath=$controls.DNSMark.Parent.Children[1].Child.Children[0]

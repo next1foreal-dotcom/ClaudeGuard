@@ -1,3 +1,24 @@
+function Read-PanelJson([string]$path) {
+ # Allow the worker to atomically replace a snapshot while this reader is open.
+ for($attempt=0;$attempt -lt 4;$attempt++){
+  try{$stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete));break}
+  catch [IO.IOException]{if($attempt -eq 3){throw};Start-Sleep -Milliseconds 10}
+ }
+ $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
+ try{return ($reader.ReadToEnd()|ConvertFrom-Json)}finally{$reader.Dispose()}
+}
+function Update-LocalPanelLocation([switch]$Force) {
+ if(!$Force -and (Get-Date) -lt $script:NextLocalLocationRead){return}
+ $script:NextLocalLocationRead=(Get-Date).AddSeconds(5)
+ $user=$null;$machine=$null
+ try{$user=(Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name Value -ErrorAction Stop).Value}catch{}
+ try{$machine=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name Value -ErrorAction Stop).Value}catch{}
+ $consent=if($user -eq 'Deny' -or $machine -eq 'Deny'){'Deny'}elseif($user -eq 'Allow' -and $machine -eq 'Allow'){'Allow'}else{'Unknown'}
+ $controls.LocationState.Text=switch($consent){'Allow'{$labels.locationAllowed};'Deny'{$labels.locationDenied};default{$labels.notTested}}
+ Set-PanelTone 'Location' $(switch($consent){'Allow'{'fail'}'Deny'{'pass'}default{'neutral'}})
+ $controls.LocationState.ToolTip=$labels.locationScope
+}
+$script:NextLocalLocationRead=[datetime]::MinValue
 function Invalidate-PanelLaunch {
  $script:ready=$false
  if(Get-Command Update-MainAction -ErrorAction SilentlyContinue){Update-MainAction}else{$controls.StartButton.IsEnabled=$false}
@@ -84,9 +105,9 @@ function Update-PanelDiagnostics($snapshot) {
  if($rtcProtected -and $rtc.state -eq 'inconclusive'){$controls.WebRTCState.Text=$labels.rtcBlocked}
  $risk=$snapshot.IPReputation
  $controls.ReputationState.Text=switch($risk.state){'pending'{$labels.checkActive};'observed'{($labels.reputationObserved -f $risk.score)};'unavailable'{$labels.serviceUnavailable};'failed'{$labels.probeFailed};default{$labels.noResult}}
- $dnsTone=if($controls.DNSState.Text -eq $labels.probeFailed){'fail'}elseif($controls.DNSState.Text -eq $labels.checkActive){'pending'}else{'neutral'}
- $rtcTone=if($rtc.state -in @('warning','failed')){'fail'}elseif($rtc.state -eq 'observed-match' -and $rtcProtected){'pass'}elseif($rtc.state -eq 'pending'){'pending'}else{'neutral'}
- $riskTone=if($risk.state -eq 'failed'){'fail'}elseif($risk.state -eq 'pending'){'pending'}else{'neutral'}
+ $dnsTone=if($controls.DNSState.Text -eq $labels.probeFailed){'fail'}elseif($controls.DNSState.Text -eq $labels.checkActive){'pending'}elseif($dns.System.state -eq 'observed' -and $dns.Proxy.state -eq 'observed'){'complete'}else{'neutral'}
+ $rtcTone=if($rtc.state -in @('warning','failed')){'fail'}elseif($rtcProtected -and $rtc.state -in @('observed-match','inconclusive')){'pass'}elseif($rtc.state -eq 'pending'){'pending'}else{'neutral'}
+ $riskTone=if($risk.state -eq 'failed'){'fail'}elseif($risk.state -eq 'pending'){'pending'}elseif($risk.state -eq 'observed'){'complete'}else{'neutral'}
  foreach($row in @(@('DNS',$dnsTone),@('WebRTC',$rtcTone),@('Reputation',$riskTone))){
   $name=$row[0];$tone=$row[1];Set-PanelTone $name $tone
   $controls[$name+'Mark'].Text=switch($tone){'fail'{'!'}'pass'{[string][char]0x2713}'pending'{[string][char]0x25CB}default{[string][char]0x00B7}}
@@ -148,6 +169,7 @@ function Apply-PanelSnapshot($snapshot) {
  $controls.LocationState.Text=switch($snapshot.Environment.location){'Allow'{$labels.locationAllowed};'Deny'{$labels.locationDenied};default{$labels.notTested}}
  Set-PanelTone 'Location' $(switch($snapshot.Environment.location){'Allow'{'fail'}'Deny'{'pass'}default{'neutral'}})
  $controls.LocationState.ToolTip=$labels.locationScope+' / '+$snapshot.Environment.locationService
+ if(!$UiSmokeTest -and !$RenderPreview){Update-LocalPanelLocation -Force}
  $displayTime=if($olderThanGuard){$script:LastGuardVerifiedTime}else{[datetimeoffset]$snapshot.Time}
  $controls.LastChecked.Text=$labels.updated+$displayTime.ToLocalTime().ToString('HH:mm:ss')
  if((!$olderEgress -and !$snapshot.Proxy.matchesPin) -or (!$olderUDP -and $config.RequireBrowserUDP -and !$snapshot.UDPProtection.ok)){
@@ -161,7 +183,11 @@ function Apply-PanelSnapshot($snapshot) {
    Set-ThemeBrush $controls.StatusText Foreground '#E7E9EA';$controls.StatusGlyph.Text='?';Set-ThemeBrush $controls.StatusGlyph Foreground '#D3AE67';Set-ThemeBrush $controls.StatusIconBackground Background '#272D32'
   }
  }
- if($snapshot.DNS.Paths.state -eq 'warning'){
+ # Paths can remain cached across a protection update; use their measurement time,
+ # never the republished snapshot time. Missing/unreadable times still block.
+ $pathTime=[datetimeoffset]::MinValue
+ $olderPathWarning=($script:LastGuardVerifiedTime -and [datetimeoffset]::TryParse([string]$snapshot.DNS.Paths.Time,[ref]$pathTime) -and $pathTime -lt $script:LastGuardVerifiedTime)
+ if($snapshot.DNS.Paths.state -eq 'warning' -and !$olderPathWarning){
   Invalidate-PanelLaunch
   $controls.ClaudeReachState.Text=$labels.networkPathWarning;$controls.ClaudeReachMark.Text='!';Set-PanelTone 'ClaudeReach' 'fail'
   $controls.StatusText.Text=$labels.blocked;$controls.StageText.Text=$labels.networkPathWarning;Set-UIPresentation 'blocked';$controls.FooterStatus.Text=$labels.footerBlocked
@@ -177,7 +203,7 @@ function Poll-PanelWorker {
  if(!$script:PanelProcess){return}
  if($script:PanelSnapshotPath -and (Test-Path -LiteralPath $script:PanelSnapshotPath)){
   try {
-   $snapshot=Get-Content -LiteralPath $script:PanelSnapshotPath -Raw -Encoding UTF8|ConvertFrom-Json
+   $snapshot=Read-PanelJson $script:PanelSnapshotPath
    if($snapshot.WorkerPid -eq $script:PanelProcess.Id -and $snapshot.Time -ne $script:PanelSeen){$script:PanelSeen=$snapshot.Time;Apply-PanelSnapshot $snapshot}
   }catch{}
  }

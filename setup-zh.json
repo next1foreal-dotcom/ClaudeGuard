@@ -7,7 +7,7 @@
   "probeBusy": "正在核验代理、分流与出口；必要时准备核验组件…",
   "enableBusy": "正在复查已确认的出口与程序…",
   "probeButton": "检测出口",
-  "enableButton": "启用保护",
+  "enableButton": "核验并启用保护",
   "backButton": "返回修改",
   "scanButton": "重新扫描",
   "noClient": "未发现可受管启动的原生客户端，请先安装。",
@@ -20,7 +20,7 @@
   "switchLight": "切换浅色磨砂",
   "switchDark": "切换深色",
   "retestButton": "重新检测",
-  "expiredHint": "出口检测已过期，请重新检测并确认。",
+  "expiredHint": "检测结果较早。勾选确认并继续，启用前会重新核验。",
   "changedHint": "出口、节点或程序已变化，请重新检测并确认。",
   "awaitAdmin": "等待 Windows 管理员授权…",
   "installRules": "正在登记防火墙规则 {0}…",
@@ -30,5 +30,7 @@
   "verifyRouting": "正在核验代理分流与节点…",
   "verifyEgress": "正在核验实际出口…",
   "saving": "核验通过，正在保存配置…",
-  "elapsed": "已用 {0} 秒"
+  "elapsed": "已用 {0} 秒",
+  "v2rayDetected": "已识别 v2rayN · 默认仅选 Claude，保留 Codex 分流",
+  "v2rayRouteUnverified": "无法确认 {0} 的固定代理路径。请补充该域名的明确代理规则后重新检测。"
 }
