@@ -48,6 +48,26 @@ function Invoke-OwnedProcess([string]$FileName, [string[]]$Arguments, [int]$Time
     finally { $process.Dispose() }
 }
 
+# Launch suspended into the existing kill-on-close job before any child can run.
+# Closing this job terminates only this invocation and its descendants.
+function Start-OwnedReleaseJob([string]$FileName, [string[]]$Arguments, [string]$WorkingDirectory, [string]$ModulePath) {
+    if (-not ('ClaudeGuardJob' -as [type])) { Add-Type -Path (Join-Path $RepoRoot 'ClaudeGuardJob.cs') }
+    $previousModules = $env:PSModulePath
+    try {
+        $env:PSModulePath = $ModulePath
+        return New-Object ClaudeGuardJob($FileName, $Arguments, $WorkingDirectory, $false)
+    }
+    finally { $env:PSModulePath = $previousModules }
+}
+
+function Invoke-ReleaseCleanup([scriptblock]$Cleanup, [System.Management.Automation.ErrorRecord]$PrimaryFailure) {
+    try { & $Cleanup }
+    catch {
+        if (-not $PrimaryFailure) { throw }
+        # Do not replace the test failure with a secondary cleanup failure.
+        Write-Warning ('Release cleanup also failed: ' + $_.Exception.Message) -WarningAction Continue
+    }
+}
 function Find-OwnedWindowProcess([int]$RootPid) {
     try { $all = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'") } catch { return $null }
     $owned = New-Object Collections.Generic.HashSet[int]
@@ -82,11 +102,14 @@ function Invoke-FreshLauncherSmoke([string]$Executable, [string]$Destination) {
     Write-Utf8NoBom (Join-Path $foreignUtility 'Microsoft.PowerShell.Utility.psd1') "@{RootModule='foreign.psm1';ModuleVersion='7.0';PowerShellVersion='7.0';FunctionsToExport=@('Get-FileHash')}"
     Write-Utf8NoBom (Join-Path $foreignUtility 'foreign.psm1') "function Get-FileHash { throw 'Foreign PowerShell module loaded' }"
     $psi.EnvironmentVariables['PSModulePath'] = $foreignModules
-    $launcher = New-Object Diagnostics.Process
-    $launcher.StartInfo = $psi
+    $launcher = $null
+    $job = $null
+    $primaryFailure = $null
     $window = $null
     try {
-        [void]$launcher.Start()
+        $job = Start-OwnedReleaseJob $Executable @('--destination', $Destination) $psi.WorkingDirectory $foreignModules
+        $launcher = [Diagnostics.Process]::GetProcessById($job.ProcessId)
+        $null = $launcher.Handle
         for ($attempt = 0; $attempt -lt 60 -and -not $window; $attempt++) {
             Start-Sleep -Milliseconds 500
             $window = Find-OwnedWindowProcess $launcher.Id
@@ -119,11 +142,20 @@ function Invoke-FreshLauncherSmoke([string]$Executable, [string]$Destination) {
         if (-not $launcher.WaitForExit(30000)) { throw 'Fresh EXE launcher did not exit after setup close.' }
         if ($launcher.ExitCode -ne 0) { throw ('Fresh EXE exited with code ' + $launcher.ExitCode) }
     }
+    catch { $primaryFailure = $_; throw }
     finally {
+        Invoke-ReleaseCleanup {
         if ($window -and -not $window.HasExited) { try { [void]$window.CloseMainWindow() } catch { }; try { [void]$window.WaitForExit(5000) } catch { } }
-        if (-not $launcher.HasExited) { try { $launcher.Kill() } catch { }; try { [void]$launcher.WaitForExit(5000) } catch { } }
-        if ($window) { $window.Dispose() }
-        $launcher.Dispose()
+        try {
+            if ($job) { $job.Dispose() }
+            if ($launcher -and -not $launcher.WaitForExit(5000)) { throw 'Owned launcher did not terminate after job cleanup.' }
+            if ($window -and -not $window.WaitForExit(5000)) { throw 'Owned setup child did not terminate after job cleanup.' }
+        }
+        finally {
+            if ($window) { $window.Dispose() }
+            if ($launcher) { $launcher.Dispose() }
+        }
+        } $primaryFailure
     }
 }
 if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
@@ -159,6 +191,7 @@ Assert-Release (([Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).FileVer
 
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('ClaudeGuard release test ' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+$releaseFailure = $null
 try {
     $verifyReceipt = Join-Path $testRoot 'verify receipt.json'
     $verifyExit = Invoke-OwnedProcess $exePath @('--verify-only', '--receipt', $verifyReceipt)
@@ -238,7 +271,9 @@ try {
     Invoke-FreshLauncherSmoke $exePath $freshDestination
     Assert-Release $true 'normal EXE reopens an existing clean 1.0.20 payload'
 }
+catch { $releaseFailure = $_; throw }
 finally {
+    Invoke-ReleaseCleanup {
     $resolvedRoot = [IO.Path]::GetFullPath($testRoot)
     $resolvedTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
     if (-not $resolvedRoot.StartsWith($resolvedTemp, [StringComparison]::OrdinalIgnoreCase) -or $resolvedRoot -notmatch 'ClaudeGuard release test [0-9a-f]{32}$') { throw ('Refusing to clean unexpected test path: ' + $resolvedRoot) }
@@ -247,7 +282,12 @@ finally {
         if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to clean a reparse-point test root.' }
         $reparse = @(Get-ChildItem -LiteralPath $resolvedRoot -Force -Recurse -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
         if ($reparse.Count -gt 0) { throw 'Refusing to clean a test tree containing a reparse point.' }
-        Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
+        # Job termination is asynchronous for descendants; allow their file handles to close.
+        for ($cleanupAttempt = 0; ; $cleanupAttempt++) {
+            try { Remove-Item -LiteralPath $resolvedRoot -Recurse -Force; break }
+            catch { if ($cleanupAttempt -ge 19) { throw }; Start-Sleep -Milliseconds 100 }
+        }
     }
+    } $releaseFailure
 }
 Write-Output ('Release tests passed: ' + $passed)
