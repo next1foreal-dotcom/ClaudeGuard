@@ -190,6 +190,7 @@ function Poll-Backend {
     switch($state.Phase){
      'ready' {$controls.StatusText.Text=$labels.ready;$controls.StageText.Text=$labels.readyHint;$controls.ChecksText.Text=$labels.checksPass;$controls.CoverageText.Text=[string]$state.ProtectedPrograms+$labels.coverage}
      'running' {$controls.StatusText.Text=$labels.running;$controls.StageText.Text=$labels.runningHint;$controls.ChecksText.Text=$labels.checksPass;$controls.CoverageText.Text=[string]$state.ProtectedPrograms+$labels.coverage;$controls.Progress.Visibility='Collapsed'}
+     'unverified' {$controls.StatusText.Text=$labels.monitorPartial;$controls.StageText.Text=$labels.monitorPartialHint;$controls.ChecksText.Text=$labels.checksPending;$script:ready=$false;$script:LastGuardVerifiedTime=$null}
      'blocked' {$controls.StatusText.Text=$labels.blocked;$controls.StageText.Text=$labels.stoppedHint;$script:ready=$false}
      'stopped' {$controls.StatusText.Text=$labels.stopped;$controls.StageText.Text=$labels.stoppedHint;$script:ready=$false}
      default {$controls.StatusText.Text=$labels.checking;if($labels.$phaseKey){$controls.StageText.Text=$labels.$phaseKey}}
@@ -306,6 +307,22 @@ if($UiSmokeTest){
   $script:backend=New-CompletionProcess $true 0;$script:mode='Install';$script:lastPhase='setup-awaiting-admin';$script:statePath=$null;Set-Busy $true
   Poll-Backend
   if($script:CompletionStarts.Count -ne 1 -or $script:backend -or $script:ready -or $script:lastPhase -ne 'blocked' -or !$controls.CheckButton.IsEnabled -or !$controls.Details.Text){throw 'Unreadable updated configuration reused the stale approved snapshot.'};$regressionChecks++
+  # A live session whose full check ends unverified withdraws the earlier pass display without stopping the session.
+  $script:backend=New-CompletionProcess $false 0;$script:mode='Launch';$script:lastPhase='checking';$script:seenTime='';$script:ready=$false;$script:StopRequested=$false;$script:LastGuardVerifiedTime=$null;Set-Busy $true
+  $script:statePath=Join-Path $root '.state\unverified-ui.json';$script:stopPath=Join-Path $root '.state\unverified-stop.signal';$disposalsBefore=$script:CompletionDisposals;$startsBefore=$script:CompletionStarts.Count
+  [IO.File]::WriteAllText($script:statePath,([pscustomobject]@{MonitorPid=$script:backend.Id;Time=[datetimeoffset]::Now.AddSeconds(-2).ToString('o');Phase='running';Detail='';ProtectedPrograms=2}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));Poll-Backend
+  if($controls.ChecksText.Text -ne $labels.checksPass -or $controls.StatusText.Text -ne $labels.running){throw 'Fixture running session did not present its verified start.'}
+  $unverifiedDetail='Fixture UNVERIFIED: transport attempts exhausted'
+  [IO.File]::WriteAllText($script:statePath,([pscustomobject]@{MonitorPid=$script:backend.Id;Time=[datetimeoffset]::Now.AddSeconds(-1).ToString('o');Phase='unverified';Detail=$unverifiedDetail}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));Poll-Backend
+  if($controls.ChecksText.Text -eq $labels.checksPass -or $controls.ChecksText.Text -ne $labels.checksPending -or $controls.StatusText.Text -in @($labels.ready,$labels.running,$labels.checking) -or $controls.StatusText.Text -ne $labels.monitorPartial){throw 'Unverified session result still presents the earlier pass checklist or status.'}
+  if($script:ready -or $script:LastGuardVerifiedTime -or $controls.EgressState.Text -eq $labels.checkPass -or $controls.StatusGlyph.Text -eq [string][char]0x2713 -or $controls.Details.Text -ne $unverifiedDetail){throw 'Unverified session result granted readiness or lost its detail.'}
+  if(!$script:backend -or $script:backend.HasExited -or $script:CompletionDisposals -ne $disposalsBefore -or $script:CompletionStarts.Count -ne $startsBefore -or !$script:UIBusy -or (Test-Path -LiteralPath $script:stopPath)){throw 'Unverified session result stopped, released, or restarted the live session.'}
+  if(!$controls.StartButton.IsEnabled -or $window.FindName('LaunchLabel').Text -ne $labels.stopSession){throw 'Unverified session result removed the stop action.'};$regressionChecks++
+  $controls.StartButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+  if(!(Test-Path -LiteralPath $script:stopPath) -or [IO.File]::ReadAllText($script:stopPath) -ne 'stop' -or !$script:StopRequested -or !$script:backend){throw 'Stop was not usable while the session was unverified.'}
+  [IO.File]::WriteAllText($script:statePath,([pscustomobject]@{MonitorPid=$script:backend.Id;Time=[datetimeoffset]::Now.ToString('o');Phase='running';Detail='';ProtectedPrograms=2}|ConvertTo-Json),[Text.UTF8Encoding]::new($false));Poll-Backend
+  if($controls.ChecksText.Text -ne $labels.checksPass -or $controls.StatusText.Text -ne $labels.running -or !$script:LastGuardVerifiedTime -or $controls.EgressState.Text -ne $labels.checkPass){throw 'A later full running result did not recover the verified display.'};$regressionChecks++
+  $script:backend=$null;$script:StopRequested=$false;$script:stopPath=$null;$script:LastGuardVerifiedTime=$null;Set-Busy $false
  }finally{
   Remove-Item Function:Start-Process
   $script:root=$savedRoot;$script:config=$savedConfig;$script:PanelRefreshPath=$savedRefreshPath;$script:PanelSnapshot=$savedSnapshot;$controls.ClientChoice.SelectedIndex=$savedSelection

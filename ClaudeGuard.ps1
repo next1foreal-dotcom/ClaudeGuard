@@ -116,7 +116,19 @@ $config=Get-GuardConfig; $programs=@($config.ProtectedPrograms)+@($probe); Asser
     Write-GuardStatus 'running' 'Claude started in the supervised process job.'
     Write-GuardLog 'launched' ($Client+'; PID '+$job.ProcessId)
     $fast={if($script:GuardStopPath -and (Test-Path -LiteralPath $script:GuardStopPath)){throw 'Stop requested by the local guard UI.'}; Assert-GuardProxyPort $config; Assert-GuardRoutingUnchanged $config}
-    $full={Assert-GuardInventory $config (Get-GuardInventory $config); Assert-GuardFirewall $programs; Assert-GuardIPv6; Assert-GuardRouting $config; Assert-GuardEgress $config; Write-GuardStatus 'running' 'Latest full network and protection check passed.'}
+    $full={
+        Assert-GuardInventory $config (Get-GuardInventory $config)
+        Assert-GuardFirewall $programs; Assert-GuardIPv6; Assert-GuardRouting $config
+        $egress=Assert-GuardEgress $config -SessionRetry -FastCheck $fast
+        if($egress.Verified -eq $true -and $egress.State -eq 'VERIFIED'){
+            Write-GuardStatus 'running' 'Latest full network and protection check passed.'
+        }else{
+            $failures=@($egress.UnverifiedHosts | ForEach-Object {$_.Host+' (curl exit '+$_.CurlExit+')'})
+            $detail='Proxy egress is UNVERIFIED. '+$(if($failures.Count){$failures -join '; '}else{'No probe host was verified.'})+' No direct fallback is allowed.'
+            Write-GuardStatus 'unverified' $detail
+            Write-GuardLog 'egress-unverified' $detail
+        }
+    }
     $childExit = Invoke-GuardWatch $job $fast $full $config.CheckIntervalSeconds
     $job=$null
     if($childExit -ne 0){throw ('Claude exited with code '+$childExit)}

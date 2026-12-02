@@ -84,15 +84,39 @@ function Assert-GuardProxyPort($config) {
         $client.EndConnect($pending)
     } finally {$client.Close()}
 }
-function Assert-GuardEgress($config) {
+function Assert-GuardEgress($config,[switch]$SessionRetry,[scriptblock]$FastCheck) {
+    if($SessionRetry -and !$FastCheck){throw 'Session retry requires a fast safety check.'}
     $probe=Get-GuardProbePath
     $timeout=Get-GuardTraceTimeout $config
+    $unverified=@();$checked=0
     foreach($url in $config.ProbeUrls) {
-        $args=@('--silent','--show-error','--fail','--ipv4','--noproxy','localhost,127.0.0.1,::1','--proxy',[string]$config.Proxy,'--connect-timeout',[string]$timeout.Connect,'--max-time',[string]$timeout.Total,[string]$url)
-        $previous=$ErrorActionPreference
-        try {$ErrorActionPreference='Continue'; $raw=& $probe @args 2>&1; $code=$LASTEXITCODE} finally {$ErrorActionPreference=$previous}
-        if($code -ne 0){throw ('Proxy trace failed for '+([uri]$url).Host+' (curl exit '+$code+'). No direct fallback is allowed.')}
-        Assert-GuardTrace ($raw -join "`n") $config
+        $checked++;$verified=$false
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $maximum=$timeout.Total
+        for($attempt=1;$attempt -le 3;$attempt++){
+            $args=@('--silent','--show-error','--fail','--ipv4','--noproxy','localhost,127.0.0.1,::1','--proxy',[string]$config.Proxy,'--connect-timeout',[string][math]::Min($timeout.Connect,$maximum),'--max-time',[string]$maximum,[string]$url)
+            $previous=$ErrorActionPreference
+            try {$ErrorActionPreference='Continue'; $raw=& $probe @args 2>&1; $code=$LASTEXITCODE; $text=$raw -join "`n"} finally {$ErrorActionPreference=$previous}
+            if($code -eq 0){Assert-GuardTrace $text $config;$verified=$true;break}
+            $failure='Proxy trace failed for '+([uri]$url).Host+' (curl exit '+$code+'). No direct fallback is allowed.'
+            $transient=$code -in @(28,52,55,56) -or ($code -eq 35 -and $text -notmatch '(?i)certificate|untrusted|revocation|revoked|expired|principal|AcquireCredentialsHandle|CERT_TRUST|SEC_E_UNTRUSTED|SEC_E_CERT|SEC_E_WRONG_PRINCIPAL')
+            if(!$SessionRetry -or !$transient){throw $failure}
+            # The retry wait and safety audit consume the same per-host budget as curl.
+            if($attempt -eq 3 -or ($timeout.Total-$clock.Elapsed.TotalSeconds) -lt 1.8){break}
+            Start-Sleep -Milliseconds 800
+            & $FastCheck
+            $maximum=[int][math]::Floor($timeout.Total-$clock.Elapsed.TotalSeconds)
+            if($maximum -lt 1){break}
+        }
+        if($SessionRetry -and !$verified){
+            $unverified+=[pscustomobject]@{Host=([uri]$url).Host;CurlExit=$code;Attempts=$attempt;Detail=$failure}
+            # Even a full-budget timeout must recheck safety before another host.
+            & $FastCheck
+        }
+    }
+    if($SessionRetry){
+        $verified=$checked -gt 0 -and $unverified.Count -eq 0
+        return [pscustomobject]@{Verified=[bool]$verified;State=$(if($verified){'VERIFIED'}else{'UNVERIFIED'});UnverifiedHosts=@($unverified)}
     }
 }
 function Set-GuardEnvironment($config) {

@@ -1,6 +1,6 @@
 # ClaudeGuard
 
-Windows 上的 Claude / Codex 网络保护启动器与常驻监测面板，包含首次配置向导。仓库提供源码、启动脚本及 1.0.19 单文件 Windows x64 EXE 构建流程。
+Windows 上的 Claude / Codex 网络保护启动器与常驻监测面板，包含首次配置向导。仓库提供源码、启动脚本及 1.0.20 单文件 Windows x64 EXE 构建流程。
 
 ## 功能
 
@@ -29,7 +29,7 @@ WebRTC 的 UDP 规则状态只取本次抽检浏览器的完整程序路径，�
 
 ## 首次配置
 
-1. 下载 [发布页](https://github.com/next1foreal-dotcom/ClaudeGuard/releases) 的 `ClaudeGuard-1.0.19-win-x64.exe` 并双击；源码用户可运行 `Open-ClaudeGuard.cmd`。没有完成配置时自动进入向导，扫描已安装程序、代理客户端和 HTTP 端口。选择需要保护的程序；核对代理地址。
+1. 下载 [发布页](https://github.com/next1foreal-dotcom/ClaudeGuard/releases) 的 `ClaudeGuard-1.0.20-win-x64.exe` 并双击；源码用户可运行 `Open-ClaudeGuard.cmd`。没有完成配置时自动进入向导，扫描已安装程序、代理客户端和 HTTP 端口。选择需要保护的程序；核对代理地址。
 2. 点击“检测出口”。工具按实际 HTTP 端口识别 v2rayN / FlClash，并检查对应分流与节点，要求所选服务的检测端点返回相同 IPv4 / 地区，展示出口、地区和节点。检测值不会自动变成批准值。
 3. 勾选出口确认，点击“启用保护”。再次比对检测结果后，请求一次 Windows 管理员授权，登记所选程序的 IPv4 / IPv6 非回环直连阻断规则，完成路由、出口、程序与防火墙核验，最后保存配置并进入面板。管理员操作必须由同一 Windows 用户完成。
 
@@ -71,6 +71,7 @@ New-Item -ItemType Directory -Path .state -Force
 powershell.exe -NoProfile -STA -File .\ClaudeGuardUI.ps1 -UiSmokeTest
 powershell.exe -NoProfile -STA -File .\GuardSetupUI.ps1 -UiSmokeTest
 powershell.exe -NoProfile -File .\Test-GuardSetup.ps1
+powershell.exe -NoProfile -File .\Test-GuardEgress.ps1
 powershell.exe -NoProfile -File .\Test-PanelDiagnostics.ps1
 ```
 
@@ -78,7 +79,7 @@ powershell.exe -NoProfile -File .\Test-PanelDiagnostics.ps1
 
 ## Windows x64 EXE 发布构建
 
-`packaging\Build-Release.ps1` 构建 1.0.19 的单文件 Windows x64 GUI 启动器。脚本只把受控的运行时 allowlist、图标和许可文件嵌入 EXE；真实 `guard-config.json`、`.state`、日志、测试脚本和发布者机器数据不会进入 payload。默认要求 Git 工作区干净，候选构建可明确使用 `-AllowDirty`：
+`packaging\Build-Release.ps1` 构建 1.0.20 的单文件 Windows x64 GUI 启动器。脚本只把受控的运行时 allowlist、图标和许可文件嵌入 EXE；真实 `guard-config.json`、`.state`、日志、测试脚本和发布者机器数据不会进入 payload。默认要求 Git 工作区干净，候选构建可明确使用 `-AllowDirty`：
 
 ```powershell
 powershell.exe -NoProfile -File .\packaging\Build-Release.ps1
@@ -87,7 +88,7 @@ powershell.exe -NoProfile -File .\packaging\Build-Release.ps1 -AllowDirty
 powershell.exe -NoProfile -File .\packaging\Test-Release.ps1
 ```
 
-产物位于 `dist\v1.0.19-<source-sha-prefix>\`：`ClaudeGuard-1.0.19-win-x64.exe`、`SHA256SUMS`、`release-receipt.json`、`sourceSHA.txt` 和 `sourceSHA.sha256`。EXE 未数字签名，Windows 可能显示发布者未知；SHA256 用于校验下载文件。EXE 首次运行把已验证 payload 原子展开到 `%LocalAppData%\ClaudeGuard\versions\1.0.19-<payload-hash-prefix>\`，再用 Windows PowerShell 5.1 启动面板；`--reconfigure` 由 appdir 中复制的 `ClaudeGuard.exe` 转发。`--verify-only` 与 `--extract-only` 仅用于本地验收。
+产物位于 `dist\v1.0.20-<source-sha-prefix>\`：`ClaudeGuard-1.0.20-win-x64.exe`、`SHA256SUMS`、`release-receipt.json`、`sourceSHA.txt` 和 `sourceSHA.sha256`。EXE 未数字签名，Windows 可能显示发布者未知；SHA256 用于校验下载文件。EXE 首次运行把已验证 payload 原子展开到 `%LocalAppData%\ClaudeGuard\versions\1.0.20-<payload-hash-prefix>\`，再用 Windows PowerShell 5.1 启动面板；`--reconfigure` 由 appdir 中复制的 `ClaudeGuard.exe` 转发。`--verify-only` 与 `--extract-only` 仅用于本地验收。
 
 这是源码的启动器封装，不会把可选依赖变成离线内置服务：真实路由审计仍需要 Python 3 + PyYAML，浏览器抽检仍需要 Edge 与标准位置的 Node.js；向导会按现有流程发现并提示这些依赖。构建和测试不会发起 Claude/账号网络请求，也不会修改防火墙或主机设置。
 
@@ -155,6 +156,13 @@ DNS 诊断在 NetCoffee 无观测时，使用 dnsleak.dev 返回的一次性测�
 - 新增共用 UI 回归直接调用生产 Apply-PanelSnapshot，覆盖新快照夹带历史警告不误拦截、历史内容仍保留、新/未知警告继续拦截，以及成功安装在 Check 启动前写入真实诊断刷新信号。保留原有失败/取消安装、完整 Check 失败和客户端身份等八项回归。
 - 下次改诊断缓存、时间顺序或安装完成链时，运行主 UI 与四客户端 smoke 及 release 验收，并在安装后实际 Update Protection，观察自动 Check、真实四项状态、启动按钮和刷新后的路径结果。软件回归不能宣称当前机器的新直连测量已正常；1.0.19 实机验收仍需独立执行。
 
+## 1.0.20 会话内瞬时探测失败与有界重试
+
+- 错误：已受管会话的一次瞬时 curl 传输失败会结束会话；之前仅调整连接与总超时，未覆盖会话内短暂断流。首次配置、面板完整 Check 和启动前检查仍须逐项严格通过，不能借会话重试取得启动批准。
+- 修正：仅运行中的完整检查传入 SessionRetry 与必需的 FastCheck；每个域名最多三次尝试，curl 请求、重试等待和尝试间安全审计共用原有 ProbeTimeoutSeconds（1–15 秒）预算。只重试 28 / 52 / 55 / 56 及不含证书信任失败的 35；证书、出口 IP、国家、缺失字段以及停止、代理或路由安全检查失败仍立即拒绝。预算或次数耗尽后保持 UNVERIFIED，不把未验证出口标为通过，不批准新节点，也不直连回退。
+- 预算边界：耗尽时仍必须执行最后一次安全审计，然后才可处理下一个域名；该审计可能额外等待回环 API（10 秒超时），因此 15 秒是每个域名的探测及重试预算，不是包括最终安全审计在内的整个检查墙钟上限。
+- 验证落点：Test-GuardEgress.ps1 离线调用真实出口检查与探针传输边界，记录次数和实际时钟，覆盖恢复、耗尽、信任失败、安全回调及多域名聚合；packaging/Test-Release.ps1 核对三份改动源码的展开哈希、逐份篡改拒绝、恢复后的完整性检查和普通 EXE 干净重开。云端 Linux / Windows 执行结果及真实桌面验收在任务记录中单独报告；新增用例不等于已执行通过。
+- 下次修改会话检查或状态轮询时，执行 Test-GuardEgress.ps1、Test-GuardSetup.ps1、Test-V2rayN.ps1、Test-PanelDiagnostics.ps1、主界面两种配置的 UiSmokeTest 及 packaging/Test-Release.ps1；实际安装后再核验严格 Check 与运行中 UNVERIFIED 展示、停止和恢复状态。
 ## 许可证
 
 项目源码按 [MIT License](LICENSE) 开源。Lucide 图标保留原有 ISC / MIT 许可证，见 [icons/LICENSE.txt](icons/LICENSE.txt)。

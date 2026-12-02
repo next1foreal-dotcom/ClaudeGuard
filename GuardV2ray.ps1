@@ -28,7 +28,7 @@ function Get-V2rayNRuntime([string]$proxy) {
  $apiPort=[int]$matches[1]
  $apiOwner=@(Get-NetTCPConnection -State Listen -LocalPort $apiPort -ErrorAction SilentlyContinue|Where-Object {$_.LocalAddress -eq '127.0.0.1' -and $_.OwningProcess -eq $core.ProcessId})
  if($apiOwner.Count -ne 1){throw 'The sing-box mode API is not owned by the same process as the HTTP port.'}
- $request=[Net.HttpWebRequest]::Create('http://'+$controller+'/configs');$request.Proxy=$null;$request.AllowAutoRedirect=$false;$request.Timeout=3000
+ $request=[Net.HttpWebRequest]::Create('http://'+$controller+'/configs');$request.Proxy=$null;$request.AllowAutoRedirect=$false;$request.Timeout=10000
  if($model.experimental.clash_api.secret){$request.Headers['Authorization']='Bearer '+[string]$model.experimental.clash_api.secret}
  try{$response=$request.GetResponse();$reader=[IO.StreamReader]::new($response.GetResponseStream());try{$live=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose();$response.Dispose()}}catch{throw 'Cannot read the live sing-box mode from its loopback control API.'}
  if($live.mode -notin @('rule','global','Rule','Global')){throw 'The live v2rayN mode is Direct or unverified. Select Rule/Global and recheck.'}

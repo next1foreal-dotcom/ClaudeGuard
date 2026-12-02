@@ -128,8 +128,8 @@ function Invoke-FreshLauncherSmoke([string]$Executable, [string]$Destination) {
 }
 if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
     $dist = Join-Path $RepoRoot 'dist'
-    $candidate = @(Get-ChildItem -LiteralPath $dist -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'v1.0.19-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-    if ($candidate.Count -ne 1) { throw 'Pass -BuildDirectory or create one dist/v1.0.19-* output first.' }
+    $candidate = @(Get-ChildItem -LiteralPath $dist -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'v1.0.20-*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+    if ($candidate.Count -ne 1) { throw 'Pass -BuildDirectory or create one dist/v1.0.20-* output first.' }
     $BuildDirectory = $candidate[0].FullName
 }
 $BuildDirectory = [IO.Path]::GetFullPath($BuildDirectory)
@@ -137,7 +137,7 @@ $receiptPath = Join-Path $BuildDirectory 'release-receipt.json'
 $sumPath = Join-Path $BuildDirectory 'SHA256SUMS'
 $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $exePath = Join-Path $BuildDirectory ([string]$receipt.executable)
-Assert-Release ($receipt.status -ne 'failed' -and [string]$receipt.version -eq '1.0.19') 'release receipt identifies version 1.0.19'
+Assert-Release ($receipt.status -ne 'failed' -and [string]$receipt.version -eq '1.0.20') 'release receipt identifies version 1.0.20'
 Assert-Release ([bool]$receipt.unsigned) 'release receipt records unsigned build'
 Assert-Release ([string]$receipt.sourceSHA -match '^[0-9a-f]{40}$') 'release receipt records source commit SHA'
 Assert-Release ((Test-Path -LiteralPath $exePath -PathType Leaf)) 'single EXE exists'
@@ -155,7 +155,7 @@ $subsystemOffset = if ($magic -eq 0x20b) { $optional + 68 } else { $optional + 6
 $subsystem = [BitConverter]::ToUInt16($pe, $subsystemOffset)
 Assert-Release ($machine -eq 0x8664) 'EXE is Windows x64'
 Assert-Release ($subsystem -eq 2) 'EXE is GUI subsystem'
-Assert-Release (([Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).FileVersion) -like '1.0.19.0*') 'EXE file version is 1.0.19.0'
+Assert-Release (([Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).FileVersion) -like '1.0.20.0*') 'EXE file version is 1.0.20.0'
 
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('ClaudeGuard release test ' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
@@ -164,7 +164,7 @@ try {
     $verifyExit = Invoke-OwnedProcess $exePath @('--verify-only', '--receipt', $verifyReceipt)
     Assert-Release ($verifyExit -eq 0) '--verify-only exits successfully'
     $verify = Get-Content -LiteralPath $verifyReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Release ([string]$verify.status -eq 'success' -and [string]$verify.version -eq '1.0.19') '--verify-only receipt is successful'
+    Assert-Release ([string]$verify.status -eq 'success' -and [string]$verify.version -eq '1.0.20') '--verify-only receipt is successful'
     Assert-Release ([string]$verify.payloadSha256 -eq [string]$receipt.payloadSHA256) '--verify-only payload hash matches build receipt'
 
     $destination = Join-Path $testRoot 'payload destination with spaces'
@@ -182,6 +182,11 @@ try {
         Assert-Release ([string]$item.sha256 -eq (Get-Sha256 $filePath)) ('extracted file hash matches: ' + $relative)
     }
 
+    foreach ($changedSource in @('ClaudeGuard.ps1', 'GuardCore.ps1', 'GuardV2ray.ps1')) {
+        $manifestEntry = @($extract.files | Where-Object { [string]$_.path -eq $changedSource })
+        Assert-Release ($manifestEntry.Count -eq 1) ('changed runtime source is present in payload manifest: ' + $changedSource)
+        Assert-Release ((Get-Sha256 (Join-Path $destination $changedSource)) -eq (Get-Sha256 (Join-Path $RepoRoot $changedSource))) ('clean 1.0.20 extracted source matches build source: ' + $changedSource)
+    }
     $configPath = Join-Path $destination 'guard-config.json'
     $statePath = Join-Path $destination '.state\user-marker.json'
     New-Item -ItemType Directory -Path (Split-Path -Parent $statePath) -Force | Out-Null
@@ -193,14 +198,24 @@ try {
     Assert-Release ((Get-Content -LiteralPath $configPath -Raw -Encoding UTF8) -eq '{"userMarker":"preserve-me"}') 'guard-config.json is preserved on relaunch'
     Assert-Release ((Get-Content -LiteralPath $statePath -Raw -Encoding UTF8) -eq '{"stateMarker":"preserve-me"}') '.state user data is preserved on relaunch'
 
-    $corruptRelative = @($extract.files | Where-Object { [string]$_.path -like '*.ps1' } | Select-Object -First 1)[0].path
-    $corruptPath = Join-Path $destination ($corruptRelative -replace '/', '\')
-    Add-Content -LiteralPath $corruptPath -Value '# deliberate corruption' -Encoding UTF8
-    $corruptReceipt = Join-Path $testRoot 'corrupt receipt.json'
-    $corruptExit = Invoke-OwnedProcess $exePath @('--extract-only', '--destination', $destination, '--receipt', $corruptReceipt)
-    Assert-Release ($corruptExit -ne 0) 'corrupted installed code is refused'
-    $corrupt = Get-Content -LiteralPath $corruptReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Release ([string]$corrupt.status -eq 'failed') 'corruption refusal writes a failed receipt'
+    $firstScript = @($extract.files | Where-Object { [string]$_.path -like '*.ps1' } | Select-Object -First 1)[0].path
+    $corruptFiles = @(@($firstScript, 'ClaudeGuard.ps1', 'GuardCore.ps1', 'GuardV2ray.ps1') | Select-Object -Unique)
+    foreach ($corruptRelative in $corruptFiles) {
+        $corruptPath = Join-Path $destination ($corruptRelative -replace '/', '\')
+        $originalBytes = [IO.File]::ReadAllBytes($corruptPath)
+        try {
+            [IO.File]::AppendAllText($corruptPath, "`n# deliberate corruption", [Text.UTF8Encoding]::new($false))
+            $corruptReceipt = Join-Path $testRoot ('corrupt ' + $corruptRelative + ' receipt.json')
+            $corruptExit = Invoke-OwnedProcess $exePath @('--extract-only', '--destination', $destination, '--receipt', $corruptReceipt)
+            Assert-Release ($corruptExit -ne 0) ('corrupted installed code is refused: ' + $corruptRelative)
+            $corrupt = Get-Content -LiteralPath $corruptReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Release ([string]$corrupt.status -eq 'failed') ('corruption refusal writes a failed receipt: ' + $corruptRelative)
+        }
+        finally { [IO.File]::WriteAllBytes($corruptPath, $originalBytes) }
+    }
+    $restoredReceipt = Join-Path $testRoot 'restored clean receipt.json'
+    $restoredExit = Invoke-OwnedProcess $exePath @('--extract-only', '--destination', $destination, '--receipt', $restoredReceipt)
+    Assert-Release ($restoredExit -eq 0) 'clean payload reopens after exact restoration of each corrupted source'
 
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $setupScript = Join-Path $destination 'GuardSetupUI.ps1'
@@ -220,6 +235,8 @@ try {
     $freshDestination = Join-Path $testRoot 'fresh normal destination with spaces'
     Invoke-FreshLauncherSmoke $exePath $freshDestination
     Assert-Release $true 'fresh EXE setup window closes through its owned child'
+    Invoke-FreshLauncherSmoke $exePath $freshDestination
+    Assert-Release $true 'normal EXE reopens an existing clean 1.0.20 payload'
 }
 finally {
     $resolvedRoot = [IO.Path]::GetFullPath($testRoot)
